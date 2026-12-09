@@ -1,0 +1,7 @@
+# dsh-archive-manager — loader 配置。
+# 插入为独立 entry：宿主半加载 package.json 的 main（lib/index.js，普通 cordis 插件），
+# dsh.client 声明让 web 端加载 ./client.js 作为浏览器半。
+# 回滚：把 enabled 改 false，或 dsh plugin --profile <name> remove dsh-archive-manager。
+- insert:
+    - id: dsh-archive-manager
+      name: dsh-archive-manager
