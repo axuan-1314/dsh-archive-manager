@@ -44,7 +44,8 @@
     "trash"
   ],
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.3.0-0 <0.4.0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-client-ui-slots": "*"
@@ -63,11 +64,6 @@
         "@deepseek-ai/dsh-client-ui-slots"
       ],
       "platform": "web"
-    },
-    "compatibility": {
-      "dshReleases": {
-        "0.2.1-rc.3": "compatible"
-      }
     }
   }
 }

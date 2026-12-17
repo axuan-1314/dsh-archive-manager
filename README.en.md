@@ -12,7 +12,7 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 > This is an unofficial community plugin and is not affiliated with DeepSeek.
 
 - Current version: 0.3.6
-- Requirements: DeepSeek Harness (compatibility declared for `0.2.1-rc.3`); Node.js `^22.19.0` or `>=24.0.0`
+- Requirements: DeepSeek Harness `>=0.3.0-0 <0.4.0`; Node.js `^22.19.0` or `>=24.0.0`
 - Release packages: [v0.3.6](https://github.com/axuan-1314/dsh-archive-manager/releases/tag/v0.3.6)
 - License: MIT
 
