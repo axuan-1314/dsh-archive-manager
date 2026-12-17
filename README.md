@@ -1,5 +1,11 @@
 # dsh-archive-manager
 
+**简体中文** | [English](README.en.md)
+
+[![CI](https://github.com/axuan-1314/dsh-archive-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/axuan-1314/dsh-archive-manager/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/axuan-1314/dsh-archive-manager)](https://github.com/axuan-1314/dsh-archive-manager/releases/latest)
+
 DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档、管理回收站，并清理日志缺失的归档记录。
 
 > [!NOTE]
@@ -91,6 +97,8 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 - [docs/DESIGN.md](docs/DESIGN.md)：架构、组件职责、数据来源、接口契约与安全边界。
 - [docs/RELEASING.md](docs/RELEASING.md)：维护者发布流程。
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录。
+- [CONTRIBUTING.md](CONTRIBUTING.md)：贡献指南。
+- [SECURITY.md](SECURITY.md)：安全策略与漏洞报告。
 
 ## 开发与测试
 

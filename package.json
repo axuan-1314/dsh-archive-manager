@@ -3,6 +3,16 @@
   "version": "0.3.6",
   "private": true,
   "description": "DeepSeek Harness 归档管理插件：归档列表、搜索、恢复、回收站（软删/还原/永久删除/清空/批量移入）与孤儿记录清理。",
+  "author": "axuan-1314",
+  "license": "MIT",
+  "homepage": "https://github.com/axuan-1314/dsh-archive-manager#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/axuan-1314/dsh-archive-manager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/axuan-1314/dsh-archive-manager/issues"
+  },
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -18,6 +28,8 @@
     "docs/RELEASING.md",
     "CHANGELOG.md",
     "README.md",
+    "README.en.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "scripts": {
@@ -31,7 +43,6 @@
     "archive",
     "trash"
   ],
-  "license": "MIT",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
   },

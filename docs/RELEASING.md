@@ -6,9 +6,9 @@
 
 - [ ] `gh auth status` 已登录且有仓库写权限。
 - [ ] 当前位于默认分支（`master`），工作区干净。
-- [ ] 核对 README、docs 与仓库 About 的声明与实现一致。
-- [ ] `npm test` 与 `npm run check` 通过。
-- [ ] `npm pack --dry-run` 清单正常：包含 `lib/`、`client.js`、`cordis.patch.yml`、`docs/DESIGN.md`、`docs/RELEASING.md`、`CHANGELOG.md`、`README.md`、`LICENSE`，不含测试、脚本与临时文件。
+- [ ] 核对 README、README.en、docs 与仓库 About 的声明与实现一致。
+- [ ] `npm test` 与 `npm run check` 通过，且 GitHub Actions CI（`windows-latest`，Node 22/24）通过。
+- [ ] `npm pack --dry-run` 清单正常：包含 `lib/`、`client.js`、`cordis.patch.yml`、`docs/DESIGN.md`、`docs/RELEASING.md`、`CHANGELOG.md`、`README.md`、`README.en.md`、`SECURITY.md`、`LICENSE`，不含测试、脚本与临时文件。
 
 ## 2. 版本提交
 
