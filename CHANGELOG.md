@@ -2,6 +2,23 @@
 
 本文件记录面向用户的版本变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.3.7] - 2026-12-17
+
+### 新增
+- 新增英文 README、`SECURITY.md` 与 `CONTRIBUTING.md`，补充非 DeepSeek 官方插件声明。
+- 仓库启用 Windows CI（Node.js 22 / 24）。
+
+### 变更
+- 兼容性声明改用 `engines.dsh: ">=0.3.0-0 <0.4.0"`，移除旧的 `dsh.compatibility` 标记；DSH 在安装与启动时按该范围校验。
+- README 安装方式统一为插件索引安装与发布包安装（插件索引位于 `dsh-tray-bridge` 仓库的 `index.json`），本地开发链接移至「开发与测试」章节。
+- `package.json` 发布清单纳入 `README.en.md` 与 `SECURITY.md`。
+
+### 修复
+- 回收站路径校验在 Windows 8.3 短路径与目录 junction 下误判为越界：不存在目标的路径归一化改为取最近已存在祖先的真实路径后再拼接，并校验回收站根目录必须位于插件目录内。
+
+### 升级提示
+- 需要 DeepSeek Harness `>=0.3.0-0 <0.4.0`；升级后无需执行额外操作。
+
 ## [0.3.6] - 2026-12-17
 
 ### 变更

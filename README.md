@@ -11,9 +11,9 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 > [!NOTE]
 > 非 DeepSeek 官方插件，与 DeepSeek 官方无关。
 
-- 当前版本：0.3.6
+- 当前版本：0.3.7
 - 适配环境：DeepSeek Harness `>=0.3.0-0 <0.4.0`；Node.js `^22.19.0` 或 `>=24.0.0`
-- 发布包：[v0.3.6](https://github.com/axuan-1314/dsh-archive-manager/releases/tag/v0.3.6)
+- 发布包：[GitHub Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest)
 - 许可证：MIT
 
 ## 功能特性
@@ -28,24 +28,22 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 
 ## 安装
 
-插件以 workspace link 方式安装到 DSH profile：
+### 方式一：插件索引安装（推荐）
 
-1. 在 `<DSH_HOME>/profiles/<profile>/package.json` 的 `dependencies` 中加入：
-
-   ```json
-   "dsh-archive-manager": "link:<本仓库路径>"
+1. 打开 DSH **插件 → 实验性插件 → 自定义插件索引**。
+2. 进入 **发现 → 添加索引源**，填写：
    ```
-
-   并在 `dsh.profile.bundles` 中追加 `"dsh-archive-manager"`。
-
-2. 在 profile 目录安装依赖：
-
-   ```bash
-   cd <DSH_HOME>/profiles/<profile>
-   pnpm install
+   git+https://github.com/axuan-1314/dsh-tray-bridge.git
    ```
+   该仓库托管插件库索引 `index.json`，为公开仓库，可直接拉取，无需额外访问凭据。
+3. 在发现页找到 **归档管理** 并安装。
 
-3. 重启 DSH。
+### 方式二：发布包安装
+
+1. 从 [Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest) 下载：
+   - `dsh-archive-manager-0.3.7.tgz`：安装包，包含运行所需文件；
+   - `dsh-archive-manager-0.3.7.zip`：完整源码包，包含测试与文档。
+2. 在 DSH **插件 → 添加插件** 中选择安装包 `dsh-archive-manager-0.3.7.tgz`，或填写该文件的绝对路径。
 
 安装后左侧栏出现「归档」入口，主面板包含「归档」与「回收站」两个页签。
 
@@ -101,6 +99,14 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 - [SECURITY.md](SECURITY.md)：安全策略与漏洞报告。
 
 ## 开发与测试
+
+本地开发调试时，可在 DSH profile（`profiles/<profile>/package.json`）的 `dependencies` 中链接本仓库：
+
+```json
+"dsh-archive-manager": "link:<本地仓库绝对路径>"
+```
+
+确认 `dsh.profile.bundles` 包含 `dsh-archive-manager` 后，在该 profile 目录执行 `pnpm install`。
 
 ```bash
 node --test                          # 单元测试

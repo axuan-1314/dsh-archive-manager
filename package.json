@@ -1,6 +1,6 @@
 {
   "name": "dsh-archive-manager",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "description": "DeepSeek Harness 归档管理插件：归档列表、搜索、恢复、回收站（软删/还原/永久删除/清空/批量移入）与孤儿记录清理。",
   "author": "axuan-1314",

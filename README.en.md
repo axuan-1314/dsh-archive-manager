@@ -11,9 +11,9 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 > [!NOTE]
 > This is an unofficial community plugin and is not affiliated with DeepSeek.
 
-- Current version: 0.3.6
+- Current version: 0.3.7
 - Requirements: DeepSeek Harness `>=0.3.0-0 <0.4.0`; Node.js `^22.19.0` or `>=24.0.0`
-- Release packages: [v0.3.6](https://github.com/axuan-1314/dsh-archive-manager/releases/tag/v0.3.6)
+- Release packages: [GitHub Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest)
 - License: MIT
 
 ## Features
@@ -28,24 +28,22 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 
 ## Installation
 
-The plugin is installed into a DSH profile as a workspace link:
+### Option 1: Plugin index installation (recommended)
 
-1. In `<DSH_HOME>/profiles/<profile>/package.json`, add to `dependencies`:
-
-   ```json
-   "dsh-archive-manager": "link:<path to this repository>"
+1. Open DSH **Plugins → Experimental Plugins → Custom Plugin Index**.
+2. Go to **Discover → Add Index Source** and enter:
    ```
-
-   and append `"dsh-archive-manager"` to `dsh.profile.bundles`.
-
-2. Install dependencies in the profile directory:
-
-   ```bash
-   cd <DSH_HOME>/profiles/<profile>
-   pnpm install
+   git+https://github.com/axuan-1314/dsh-tray-bridge.git
    ```
+   This public repository hosts the plugin library index `index.json`; it can be fetched directly without extra credentials.
+3. Find **Archive Manager** on the Discover page and install it.
 
-3. Restart DSH.
+### Option 2: Release package installation
+
+1. Download from [Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest):
+   - `dsh-archive-manager-0.3.7.tgz`: install package containing the files required at runtime;
+   - `dsh-archive-manager-0.3.7.zip`: full source archive containing tests and documentation.
+2. In DSH **Plugins → Add Plugin**, select the install package `dsh-archive-manager-0.3.7.tgz` or enter its absolute path.
 
 After installation, an **Archive** entry appears in the left sidebar, and the main panel has two tabs: **Archive** and **Trash**.
 
@@ -101,6 +99,14 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, API contract, an
 - [SECURITY.md](SECURITY.md): security policy and vulnerability reporting (Chinese).
 
 ## Development and testing
+
+For local development, link this repository in the DSH profile (`profiles/<profile>/package.json`) under `dependencies`:
+
+```json
+"dsh-archive-manager": "link:<absolute path to the local repository>"
+```
+
+Make sure `dsh.profile.bundles` includes `dsh-archive-manager`, then run `pnpm install` in that profile directory.
 
 ```bash
 node --test                          # unit tests
