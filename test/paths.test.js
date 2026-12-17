@@ -3,7 +3,7 @@
 // 这是安全边界：所有 fs.rm 都经过 assertInsideTrash。这里既验证它拦住
 // 越界路径，也验证它不会误伤合法路径（后者同样重要——太严会让插件不可用）。
 import assert from "node:assert/strict";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -45,7 +45,19 @@ test("assertInsideTrash 放行回收站内的合法目标", async () => {
     const entry = join(trashRoot(home), "session-abc");
     await mkdir(entry, { recursive: true });
     const resolved = await assertInsideTrash(home, entry);
-    assert.equal(resolved, entry);
+    assert.equal(resolved, await realpath(entry));
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("assertInsideTrash 对回收站内不存在的子路径也能归一化比较（8.3 短路径回归）", async () => {
+  const home = await makeHome();
+  try {
+    await mkdir(trashRoot(home), { recursive: true });
+    const missing = join(trashRoot(home), "session-missing");
+    const resolved = await assertInsideTrash(home, missing);
+    assert.equal(resolved, await realpath(trashRoot(home)).then((root) => join(root, "session-missing")));
   } finally {
     await dropHome(home);
   }
