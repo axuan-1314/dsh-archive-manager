@@ -5,9 +5,9 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 > [!NOTE]
 > 非 DeepSeek 官方插件，与 DeepSeek 官方无关。
 
-- 当前版本：0.3.5
+- 当前版本：0.3.6
 - 适配环境：DeepSeek Harness（兼容声明 `0.2.1-rc.3`）；Node.js `^22.19.0` 或 `>=24.0.0`
-- 发布包：暂无（按「安装」使用 link 方式）
+- 发布包：[v0.3.6](https://github.com/axuan-1314/dsh-archive-manager/releases/tag/v0.3.6)
 - 许可证：MIT
 
 ## 功能特性
