@@ -1,14 +1,46 @@
-// 测试夹具：在临时目录里造一个接近真实的 DSH_HOME。
+// 测试夹具：在临时目录里造一个「像真的」DSH_HOME。
 //
-// 为什么不用真实 ~/.dsh：测试会删除文件，不能指向用户的真实数据目录。
-// 这里的夹具按真实数据结构构造（见 docs/DESIGN.md「数据来源」）：
+// 为什么不用真实 ~/.dsh：测试会删文件，真实 home 里有用户会话数据。
+// 这里的夹具按 DSH 的真实目录结构构造：
 //   sessions/<encoded-cwd>/<sessionId>/session.v4.jsonl.zstd
 //   storages/workspace.json
 //   storages/session_projcache/sessions/<sessionId>.json
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import fsPromises, { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import zlib from "node:zlib";
+
+/**
+ * 临时替换 node:fs/promises 的导出，并同步到 ESM 命名绑定。
+ *
+ * 产品代码（如 lib/trash.js）直接 `import { rename, cp, rm } from "node:fs/promises"`，
+ * 只改 default 对象不够，必须调用 syncBuiltinESMExports() 才能让已加载的命名绑定
+ * 看到替身。patches 形如 `{ rename: (original) => replacement }`；无论回调成功或
+ * 抛错，finally 都会恢复原函数并再次 syncBuiltinESMExports()，避免桩泄漏到其他
+ * 用例（注意 helpers 自身的 rm/dropHome 也走同一份命名绑定，所以不要在桩生效期间
+ * 依赖未放行的 rm）。
+ * @template T
+ * @param {Record<string, (original: Function) => Function>} patches
+ * @param {(originals: Record<string, Function>) => Promise<T> | T} fn
+ * @returns {Promise<T>}
+ */
+export async function withFsPatches(patches, fn) {
+  const originals = {};
+  for (const [name, makeReplacement] of Object.entries(patches)) {
+    originals[name] = fsPromises[name];
+    fsPromises[name] = makeReplacement(originals[name]);
+  }
+  syncBuiltinESMExports();
+  try {
+    return await fn(originals);
+  } finally {
+    for (const [name, original] of Object.entries(originals)) {
+      fsPromises[name] = original;
+    }
+    syncBuiltinESMExports();
+  }
+}
 
 /**
  * 造一个临时 DSH_HOME。
@@ -105,12 +137,12 @@ export async function writeSession(home, input) {
 }
 
 /**
- * 落一份标题缓存（结构与真实数据一致）。
+ * 落一份标题缓存（结构与实测一致）。
  *
  * 第二个参数既可以是标题字符串（旧用法），也可以是
  * `{ title?, workingDirectory?, titleVal? }` 对象——后者用于构造
  * 「projcache 里有 cwd 但 workspace.json 里没有归属」的孤儿条目，
- * 这正是真实数据里孤儿条目的常见形态。
+ * 这正是真实数据里 32/47 条的形态。
  * @param {string} home
  * @param {string} sessionId
  * @param {string | { title?: string | null, workingDirectory?: string | null, titleVal?: string | null }} input
@@ -173,7 +205,7 @@ export function stubActivity(options = {}) {
 }
 
 /**
- * 落 workspace.json（结构与真实数据一致：tables.workspaces 是对象 map，不是数组）。
+ * 落 workspace.json（结构按实测：tables.workspaces 是对象 map，不是数组）。
  * @param {string} home
  * @param {{ workspaces?: Array<{ id: string, path: string, title: string, sessionIds: string[] }>, archived?: string[], pinned?: string[] }} input
  */
@@ -203,6 +235,80 @@ export async function writeWorkspaceState(home, input = {}) {
   const dir = join(home, "storages");
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "workspace.json"), JSON.stringify(state, null, 2), "utf8");
+}
+
+/**
+ * 落 DSH 0.4.0（storage v3）形状的 workspace.json。
+ *
+ * v3 把目录从 workspaces 记录挪进独立的 environments 表：
+ *   tables.workspaces[<id>] = { title, defaultEnvironmentId, sessionIds, createdAt, updatedAt }
+ *   tables.environments[<envId>] = { resources: [{ kind: "dir", path }], createdAt, updatedAt }
+ *
+ * input.workspaces 每项 { id, title, sessionIds, path?, environmentId?, resources? }：
+ *   - environmentId 缺省为 `env-<id>`；
+ *   - path（字符串）或 resources 给了就自动生成对应 environment（resources
+ *     缺省为 [{ kind: "dir", path }]）；两者都不给则不生成，用来造「环境缺失」；
+ *   - input.environments 传 null 表示整张 environments 表缺席（畸形用例）；
+ *     默认（未传或传对象）时 environments 表总会被写出，对象内容可显式追加/
+ *     覆盖自动生成的条目。
+ * @param {string} home
+ * @param {{ workspaces?: Array<{ id: string, title?: string, sessionIds?: string[], path?: string, environmentId?: unknown, resources?: unknown }>, environments?: Record<string, unknown> | null, archived?: string[], pinned?: string[] }} input
+ */
+export async function writeWorkspaceStateV3(home, input = {}) {
+  const workspaces = input.workspaces ?? [];
+  const tableObj = {};
+  const environments = {};
+  for (const ws of workspaces) {
+    const environmentId = ws.environmentId !== undefined ? ws.environmentId : `env-${ws.id}`;
+    tableObj[ws.id] = {
+      title: ws.title,
+      defaultEnvironmentId: environmentId,
+      sessionIds: ws.sessionIds ?? [],
+      createdAt: "2026-07-24T00:00:00.000Z",
+      updatedAt: "2026-07-24T00:00:00.000Z",
+    };
+    if ((ws.path !== undefined || ws.resources !== undefined)
+      && typeof environmentId === "string"
+      && !Object.hasOwn(environments, environmentId)) {
+      environments[environmentId] = {
+        resources: ws.resources !== undefined ? ws.resources : [{ kind: "dir", path: ws.path }],
+        createdAt: "2026-07-24T00:00:00.000Z",
+        updatedAt: "2026-07-24T00:00:00.000Z",
+      };
+    }
+  }
+  const tables = { workspaces: tableObj };
+  if (input.environments !== null) {
+    tables.environments = { ...environments, ...(input.environments ?? {}) };
+  }
+  const state = {
+    unit: { name: "workspace", version: 3 },
+    global: {
+      initialized: true,
+      defaultWorkspaceId: workspaces[0]?.id ?? null,
+      workspaceIds: workspaces.map((ws) => ws.id),
+      archivedSessionIds: input.archived ?? [],
+      pinnedSessionIds: input.pinned ?? [],
+    },
+    tables,
+  };
+  const dir = join(home, "storages");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "workspace.json"), JSON.stringify(state, null, 2), "utf8");
+}
+
+/**
+ * 一个绝对路径在公开文案/JSON 里可能泄漏的形态：原文、正斜杠、反斜杠、
+ * JSON 字符串转义后的双反斜杠。用于断言公开错误文本不含沙箱 home 路径
+ * （Windows 下正反斜杠两种形态都要挡住）。
+ * @param {string} path
+ * @returns {string[]}
+ */
+export function pathLeakVariants(path) {
+  const posix = path.replace(/\\/g, "/");
+  const win = path.replace(/\//g, "\\");
+  const jsonEscaped = path.replace(/\\/g, "\\\\");
+  return [...new Set([path, posix, win, jsonEscaped])].filter((variant) => variant.length > 0);
 }
 
 /**

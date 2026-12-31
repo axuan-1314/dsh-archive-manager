@@ -1,20 +1,18 @@
 // 浏览器半的纯函数测试。
 //
 // client.js 是挂在 window.__ModuleLoader__ 上的浏览器模块，不能直接 import。
-// 加载器（假 window + 最小 react 桩）位于 ./client-loader.js，三个测试
+// 加载器（假 window + 最小 react 桩）已收敛到 ./client-loader.js，三个测试
 // 文件共用同一份 —— 桩件一旦不同步，测试就会开始验证不同的模块。
 //
 // 这里验的是：
 //   - 时间/字节的边界（0、负数、未来时间、超大值）
-//   - 标题回落（这是与后端 hasTitle 契约的接缝，无标题的空会话会走这条路）
+//   - 标题回落（这是与后端 hasTitle 契约的接缝，实测有 5 条空会话走这条路）
 //   - 破坏性文案里的「释放字节数」不得编造
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { test } from "node:test";
-import { loadClient } from "./client-loader.js";
+import { loadClient, mountPage } from "./client-loader.js";
 
-const client = await loadClient();
+const client = await loadClient({ render: true });
 const pure = client.__pure;
 
 test("client 导出 apply/inject，且 inject 只声明 slots", () => {
@@ -79,7 +77,7 @@ test("titleOf 优先用真标题", () => {
 });
 
 test("titleOf 对 hasTitle=false 标注无标题而非把 uuid 当标题", () => {
-  const id = "session-c33c1ae9-d129-424c-925b-fc2e94b3e94e";
+  const id = "session-11111111-2222-3333-4444-555555555555";
   const out = pure.titleOf({ sessionId: id, title: id, hasTitle: false });
   assert.equal(out.includes("无标题"), true, `实际 ${out}`);
   assert.equal(out.includes(id), false, "完整 uuid 不该作为标题印出");
@@ -110,13 +108,65 @@ test("releasedText 不编造字节数", () => {
   assert.match(pure.releasedText(-1), /未由后端回报/);
 });
 
-test("客户端所有 API 路径都是相对路径（不带前导斜杠）", async () => {
-  const source = await readFile(join(import.meta.dirname, "..", "client.js"), "utf8");
-  // fetch 目标必须由 API_PREFIX 拼出，且前缀是相对的
-  const prefixMatch = source.match(/const API_PREFIX = "([^"]+)"/);
-  assert.ok(prefixMatch !== null, "必须声明 API_PREFIX");
-  assert.equal(prefixMatch[1].startsWith("/"), false, `API_PREFIX 不能带前导斜杠：${prefixMatch[1]}`);
-  assert.equal(prefixMatch[1].endsWith("/"), true, "API_PREFIX 必须以斜杠结尾");
-  // 不得出现硬编码的绝对 API 路径
-  assert.equal(/fetch\("\/api\//.test(source), false, "不得硬编码 /api/ 绝对路径");
+test("客户端所有 API 请求路径都是相对路径（不带前导斜杠）且统一 POST JSON", async (t) => {
+  const item = {
+    sessionId: "s1",
+    title: "会话一",
+    hasTitle: true,
+    hasLog: true,
+    bytes: 1024,
+    updatedAt: Date.now() - 60_000,
+    cwd: "D:\\proj",
+  };
+  const page = mountPage({
+    client,
+    handlers: {
+      list: () => ({ ok: true, value: { items: [item], total: 1 } }),
+      "trash/list": () => ({
+        ok: true,
+        value: {
+          entries: [{
+            trashedId: "t1",
+            sessionId: "s-t1",
+            title: "回收项",
+            hasTitle: true,
+            bytes: 1024,
+            deletedAt: Date.now() - 60_000,
+            cwd: "D:\\proj",
+          }],
+          totalBytes: 1024,
+        },
+      }),
+      detail: () => ({ ok: true, value: { firstUserMessage: "正文", eventCount: 1, eventCountExact: true } }),
+      restore: () => ({ ok: true, value: {} }),
+    },
+  });
+  t.after(() => page.unmount());
+  await page.flush();
+
+  // 触发读端点（list/stats/trash/list/detail）与写端点（restore），检查实际 fetch 的 URL
+  assert.equal(page.click(page.findByRole("tab", { name: "回收站" })), true);
+  await page.flush();
+  assert.equal(page.click(page.findByRole("tab", { name: "归档" })), true);
+  await page.flush();
+  const rowMain = page.find((node) => node.props?.role === "button"
+    && node.props["aria-controls"] === "dam-detail-s1");
+  assert.equal(page.click(rowMain), true);
+  await page.flush();
+  assert.equal(page.click(page.findButton("恢复")), true);
+  assert.equal(page.click(page.findButton("确认恢复")), true);
+  await page.flush();
+
+  const endpoints = new Set(page.requests.map((record) => record.endpoint));
+  for (const expected of ["list", "stats", "trash/list", "detail", "restore"]) {
+    assert.equal(endpoints.has(expected), true, `行为路径必须实际请求到 ${expected}`);
+  }
+  assert.ok(page.requests.length >= 5);
+  for (const record of page.requests) {
+    assert.equal(record.url.startsWith("/"), false, `API 路径不能带前导斜杠：${record.url}`);
+    assert.equal(record.url, "api/dsh-archive-manager/" + record.endpoint,
+      "所有请求必须由同一个相对 API_PREFIX 拼出");
+    assert.equal(record.method, "POST", "所有 API 都必须 POST");
+    assert.equal(record.headers["content-type"], "application/json");
+  }
 });

@@ -11,8 +11,8 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 > [!NOTE]
 > This is an unofficial community plugin and is not affiliated with DeepSeek.
 
-- Current version: 0.3.7
-- Requirements: DeepSeek Harness `>=0.3.0-0 <0.4.0`; Node.js `^22.19.0` or `>=24.0.0`
+- Current version: 0.3.8
+- Requirements: DeepSeek Harness `>=0.3.0-0 <0.5.0-0`; Node.js `^22.19.0` or `>=24.0.0`
 - Release packages: [GitHub Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest)
 - License: MIT
 
@@ -21,10 +21,11 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 - **Archive list**: shows the title, directory, size, creation time, update time, and workspace of archived sessions, sorted by update time descending.
 - **Search**: live, case-insensitive filtering by title, directory, workspace name, or session ID.
 - **Restore**: removes a session from the archive set and returns it to its original workspace; only the archive state changes, no files on disk are touched.
-- **Trash**: moving a session to the trash (soft delete) moves the whole session log directory into the plugin's trash directory, with restore, permanent delete, and empty trash support.
+- **Trash**: moving a session to the trash (soft delete) moves the whole session log directory into the plugin's trash directory, with search, restore, permanent delete, and empty trash support.
 - **Batch move**: moves the entire archive set or the current search results to the trash in one action; requires typing a confirmation word, and can stop or skip running sessions first.
 - **Orphan cleanup**: removes archive records whose logs no longer exist, and cleans up workspace slots that point to sessions that have disappeared.
-- **Session details**: click an archived row to expand the first user message and event count; large logs only read the first 64 KB prefix, falling back to a full read when the first message is not in the prefix.
+- **Session details**: click an archived row or a trash row to expand the first user message and event count; large logs only read the first 64 KB prefix, falling back to a full read when the first message is not in the prefix.
+- **Auto refresh and keyboard support**: the archive tab subscribes to host workspace changes with a 5-second fallback refresh; confirmation strips support Escape to cancel, autofocus, and focus restoration on close.
 
 ## Installation
 
@@ -41,9 +42,9 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 ### Option 2: Release package installation
 
 1. Download from [Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest):
-   - `dsh-archive-manager-0.3.7.tgz`: install package containing the files required at runtime;
-   - `dsh-archive-manager-0.3.7.zip`: full source archive containing tests and documentation.
-2. In DSH **Plugins → Add Plugin**, select the install package `dsh-archive-manager-0.3.7.tgz` or enter its absolute path.
+   - `dsh-archive-manager-0.3.8.tgz`: install package containing the files required at runtime;
+   - `dsh-archive-manager-0.3.8.zip`: full source archive containing tests and documentation.
+2. In DSH **Plugins → Add Plugin**, select the install package `dsh-archive-manager-0.3.8.tgz` or enter its absolute path.
 
 After installation, an **Archive** entry appears in the left sidebar, and the main panel has two tabs: **Archive** and **Trash**.
 
@@ -52,39 +53,45 @@ After installation, an **Archive** entry appears in the left sidebar, and the ma
 ### Archive tab
 
 - The top summary bar shows **Archived**, **Trash**, and **Total sessions**.
-- The toolbar contains a search box, refresh, clean up orphan records, and move all to trash buttons; when a search term is entered, the button label changes to "Move filtered results".
-- Each row shows the title, directory, size, creation time, update time, pinned marker, missing-log marker, and workspace, with **Restore** and **Move to Trash** actions; rows with missing logs show **Clean up record** instead of **Move to Trash**.
-- Click the row body to expand details: first user message, event count, and short ID. When using the 64 KB prefix read, the event count is shown as "events ≥N"; with a full read it is shown as "events N".
+- The toolbar contains a search box, a last-scan hint, refresh, clean up orphan records, and move all to trash buttons; when a search term is entered, the button label changes to "Move filtered results"; when more than 200 matches are truncated, the full match count and a truncation hint are shown.
+- Each row shows the title, directory, size, creation time, update time, pinned marker, missing-log marker, and workspace, with **Restore** and **Move to Trash** actions; rows with missing logs disable **Restore** and show **Clean up record** instead of **Move to Trash**. Tab switching and the search box are locked while a write operation is in progress.
+- Click the row body to expand details: first user message, event count, and short ID. When using the 64 KB prefix read, the event count is shown as "events ≥N"; with a full read it is shown as "events N". Failed or soft-error reads offer a **Retry** action.
+- While the archive tab is open it stays in sync with the host: archiving or unarchiving from the sidebar refreshes immediately, with a 5-second fallback poll and refresh on window focus/visibility; refreshing pauses while a confirmation panel or write operation is active or the page is hidden.
 
 ### Moving to trash
 
 - Single move: the session log directory is moved as a whole to `<DSH_HOME>/archive-manager/trash/<sessionId>/session/`, and a `meta.json` is written.
-- The archive set is left unchanged: soft-deleted sessions remain in the archive set and show as "missing log" in the archive list, so deleted sessions do not reappear in the workspace session list. After permanent deletion from the trash, use **Clean up orphan records** to remove the record.
+- Soft delete does not write to the archive set or workspace slots: once the session log is moved to the trash, its archive record is hidden from the archive list and shown only once in the trash tab (so deleted sessions do not reappear in the workspace session list). Permanently deleting or emptying the trash removes the archive record and workspace slot automatically.
 - Running sessions: by default the move is refused and the confirmation panel shows the current activity (turn, job, reminder, etc.); checking **Stop the session's ongoing activity first** requests the host to stop the activity before moving files.
 - Batch move: requires typing the confirmation word "全部移入" (move all); the target set is recalculated server-side from the current query and is not limited by the number of displayed rows; checking **Stop ongoing activity of these sessions first** stops sessions before moving, otherwise running sessions are skipped, with skipped and failed items reported one by one.
 
 ### Trash tab
 
-- Lists trash entries, including title, directory, size, deletion time, **originally archived** marker, and **corrupted metadata** marker.
-- **Restore** moves the session directory back to its original location and restores the archived state if it was archived before deletion.
-- **Permanent delete** deletes only that entry inside the trash and cannot be undone.
-- **Empty trash** permanently deletes all entries one by one and requires typing the confirmation word "清空" (empty); failed entries are reported if some deletions fail.
+- A search box at the top filters loaded entries by title, directory, or session ID; the count shows "M matched · N total · X used". When nothing matches, an empty state is shown, while **Empty trash** still acts on all entries and says so in its confirmation text.
+- Lists trash entries, including title, directory, size, deletion time, **originally archived** marker, and **corrupted metadata** marker; click a row or press Enter/Space to expand the first user message and event count.
+- **Restore** moves the session directory back to its original location and restores the archived state if it was archived before deletion; if the files are restored but restoring the archived state fails, the result is reported honestly (files are back in place and the session can be archived again from the DSH sidebar). Entries with corrupted metadata disable **Restore**.
+- **Permanent delete** deletes only that entry inside the trash, cannot be undone, and removes the corresponding archive record and workspace slot.
+- **Empty trash** permanently deletes all entries one by one and requires typing the confirmation word "清空" (empty); failed entries are reported and their records are cleaned up as well.
 
 ### Cleaning up orphan records
 
 **Clean up orphan records** cleans up two kinds of entries where "the record remains but the log is gone":
 
-- Archive orphans: session IDs in the archive set with no corresponding session directory on disk.
-- Workspace stale slots: session IDs still listed in a workspace's `sessionIds` that have no log on disk and are not in the archive set.
+- Archive orphans: session IDs in the archive set with no log file on disk (including empty session directories).
+- Workspace stale slots: session IDs still listed in a workspace's `sessionIds` that have no log file on disk and are not in the archive set.
 
-Cleanup only modifies the archive set and workspace records; it does not move files, does not write to the trash, and has no undo entry; entries whose payload is still in the trash are skipped.
+Cleanup only modifies the archive set and workspace records; it does not move files, does not write to or delete anything in the trash, and has no undo entry; entries whose payload is still in the trash are skipped (restore or permanently delete them in the trash tab first).
 
 ## Data and security boundaries
 
 - Read-only sources: `<DSH_HOME>/storages/workspace.json` (archive set, pinned set, workspace records), `<DSH_HOME>/storages/session_projcache/sessions/<sessionId>.json` (title, working directory, creation time), and `<DSH_HOME>/sessions/<project directory key>/<sessionId>/session.v4.jsonl.zstd` (session logs).
-- The only writable location: `<DSH_HOME>/archive-manager/`. Permanent deletion only acts inside the trash directory; original logs are only moved to the trash by directory rename.
-- Archive state changes go through the host `workspaceRegistry`; restore, trash restore, and orphan cleanup require that service and return `no-registry` when it is missing. Soft delete has zero dependency on `workspaceRegistry`.
+- The only writable location: `<DSH_HOME>/archive-manager/`. Permanent deletion only acts inside the trash directory; original logs are only moved to the trash by directory moves.
+- `hasLog` strictly means the log file `session.v4.jsonl.zstd` exists, and `hasDir` indicates whether the session directory exists; sessions with only an empty directory are shown as "missing log" and enter the orphan cleanup target.
+- Archive state changes go through the host `workspaceRegistry`; restore, trash restore, and orphan cleanup require that service and return `no-registry` when it is missing. `restore` also verifies that the log file exists: IDs without a log on disk return 409 `no-log` and point to orphan cleanup. Soft delete has zero dependency on `workspaceRegistry`.
+- Soft delete claims the trash entry with an atomic `mkdir` without `recursive`, so concurrent deletes of the same session have exactly one winner; restore checks that `meta.relPath` stays inside the real `sessions/` root and rejects directory-link traversal; cross-device (EXDEV) restore copies to a unique temporary directory, verifies size, and publishes with an atomic rename, cleaning only its own temporary path on failure.
+- `detail` accepts mutually exclusive `{ sessionId }` and `{ trashedId }`; `{ trashedId }` only reads the plugin's trash payload and returns the soft error `session log not found on disk` when missing.
 - Session IDs only allow `[A-Za-z0-9_-]{1,128}`; trash paths are validated by `assertInsideTrash`.
+- Public error messages never contain absolute paths or raw file system details; raw errors are kept in the host log via `cause`.
 - Routes are mounted first on the host `connection` fetch routes (subject to host browser peer authentication); when `connection` is unavailable, they fall back to `webServer` prefix routes and call `connection.requestRejection` at the start of each handler, returning 401 or 403 when authentication fails.
 - Attachments are not deleted, and title caches in `session_projcache` are not deleted.
 
@@ -110,18 +117,19 @@ Make sure `dsh.profile.bundles` includes `dsh-archive-manager`, then run `pnpm i
 
 ```bash
 node --test                          # unit tests
-npm run check                        # syntax check
+npm run check                        # syntax check (lib / client.js / scripts / test)
+npm pack --dry-run                   # inspect release package contents
 node scripts/smoke-readonly.mjs      # read-only smoke test against DSH_HOME (defaults to ~/.dsh)
 node scripts/diagnose-readonly.mjs   # compare files before and after read-only calls
 ```
 
-The read-only smoke scripts read the `DSH_HOME` environment variable and fall back to `~/.dsh` when it is unset. The scripts call read-only endpoints such as `list`, `detail`, and `stats` against `DSH_HOME`, and compare the file state of `<DSH_HOME>/archive-manager/` before and after the calls.
+The read-only smoke scripts read the `DSH_HOME` environment variable and fall back to `~/.dsh` when it is unset. The scripts call read-only endpoints such as `list`, `detail`, and `stats` against `DSH_HOME`; checks whose data sources are absent (empty archive, missing `sessions/`, no display sources) are skipped, and the file and directory state of `<DSH_HOME>/archive-manager/` is compared before and after the calls. The diagnose script likewise snapshots `archive-manager/` and attributes changes under it to the plugin rather than to host activity.
 
 Detailed docs are currently in Chinese.
 
 ## Known limitations
 
-- Restore, trash restore, and orphan cleanup depend on the host `workspaceRegistry`; without that service they return 500 `no-registry`.
+- Restore, trash restore, and orphan cleanup depend on the host `workspaceRegistry`; without that service they return 500 `no-registry`. Archive records with a missing log cannot be restored (the server returns 409 `no-log`); use **Clean up orphan records** instead.
 - Session logs are an opaque format: the list only reads file metadata; details read and decode the first 64 KB prefix, falling back to a full read when the prefix does not contain the first user message; no full-text index is built and logs are never modified.
 - The event count from a prefix read is only a lower bound; the API returns `eventCountExact: false`.
 - When the projcache field is missing, `createdAt` uses the log file's `birthtimeMs`; it is empty when the file system does not record creation time.

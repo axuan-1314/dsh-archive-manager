@@ -2,13 +2,13 @@
 //
 // 这层的失败模式是「静默降级」——解析不出归档集合时列表静默变空，
 // 用户会以为归档丢了。所以每种畸形输入都要断言它是抛错还是降级，
-// 而不是笼统地断言「不崩溃」。
+// 而不是笼统地"不崩就行"。
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { indexSessionWorkspace, readDisplayFields, readWorkspaceState } from "../lib/store.js";
-import { dropHome, makeHome, writeProjcache, writeWorkspaceState } from "./helpers.js";
+import { dropHome, makeHome, pathLeakVariants, withFsPatches, writeProjcache, writeWorkspaceState, writeWorkspaceStateV3 } from "./helpers.js";
 
 test("readWorkspaceState 解析归档/置顶/workspace 归属", async () => {
   const home = await makeHome();
@@ -39,7 +39,44 @@ test("readWorkspaceState 对缺失文件抛 no-state（不静默返回空）", a
   try {
     await assert.rejects(() => readWorkspaceState(home), (error) => {
       assert.equal(error.code, "no-state");
+      // 公开文案不含盘上路径与原始 fs message；原始错误挂在 cause 上供日志
+      assert.equal(error.message, "cannot read workspace state; details in the host log");
+      assert.equal(error.cause?.code, "ENOENT");
+      for (const variant of pathLeakVariants(home)) {
+        assert.equal(error.message.includes(variant), false, `no-state 消息泄漏路径形态：${variant}`);
+      }
       return true;
+    });
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("readWorkspaceState 不可读（EACCES，原始 message 带路径）时 no-state 仍不含路径且 cause 保留原错", async () => {
+  const home = await makeHome();
+  try {
+    await writeWorkspaceState(home, { archived: [] });
+    const workspacePath = join(home, "storages", "workspace.json");
+    const rawError = Object.assign(
+      new Error(`EACCES: permission denied, open '${workspacePath}'`),
+      { code: "EACCES" },
+    );
+    await withFsPatches({
+      readFile: (realReadFile) => async (target, ...rest) => {
+        if (String(target) === workspacePath) throw rawError;
+        return await realReadFile(target, ...rest);
+      },
+    }, async () => {
+      await assert.rejects(() => readWorkspaceState(home), (error) => {
+        assert.equal(error.code, "no-state");
+        assert.equal(error.message, "cannot read workspace state; details in the host log");
+        assert.equal(error.cause, rawError, "原始 fs 错误挂在 cause 上供宿主日志记录");
+        for (const variant of [...pathLeakVariants(home), ...pathLeakVariants(workspacePath)]) {
+          assert.equal(error.message.includes(variant), false, `no-state 消息泄漏路径形态：${variant}`);
+        }
+        assert.equal(error.message.includes("permission denied"), false, "不转发原始 fs message");
+        return true;
+      });
     });
   } finally {
     await dropHome(home);
@@ -53,6 +90,11 @@ test("readWorkspaceState 对坏 JSON 抛 bad-state", async () => {
     await writeFile(join(home, "storages", "workspace.json"), "{not json", "utf8");
     await assert.rejects(() => readWorkspaceState(home), (error) => {
       assert.equal(error.code, "bad-state");
+      assert.equal(error.message, "workspace state is not valid JSON; details in the host log");
+      assert.equal(error.cause instanceof SyntaxError, true, "原始 JSON 解析错误挂在 cause 上");
+      for (const variant of pathLeakVariants(home)) {
+        assert.equal(error.message.includes(variant), false);
+      }
       return true;
     });
   } finally {
@@ -60,7 +102,168 @@ test("readWorkspaceState 对坏 JSON 抛 bad-state", async () => {
   }
 });
 
-test("readWorkspaceState 对缺字段的结构降级为空集合而非抛错", async () => {
+test("readWorkspaceState 兼容 v3：workspace 无 path，主目录取 environments 首个有效 dir 资源", async () => {
+  const home = await makeHome();
+  try {
+    await writeWorkspaceStateV3(home, {
+      workspaces: [
+        {
+          id: "ws-v3",
+          title: "v3 项目",
+          sessionIds: ["s1", "s2"],
+          resources: [
+            { kind: "other", path: "D:\\not-a-dir" },
+            { kind: "dir", path: "" },
+            { kind: "dir", path: 42 },
+            null,
+            { kind: "dir", path: "D:\\proj-node" },
+            { kind: "dir", path: "D:\\second-dir" },
+          ],
+        },
+      ],
+      archived: ["s1"],
+      pinned: ["s2"],
+    });
+    const state = await readWorkspaceState(home);
+    assert.deepEqual(state.archivedSessionIds, ["s1"]);
+    assert.deepEqual(state.pinnedSessionIds, ["s2"]);
+    assert.equal(state.workspaces.length, 1);
+    assert.equal(state.workspaces[0].id, "ws-v3");
+    assert.equal(state.workspaces[0].path, "D:\\proj-node");
+    assert.deepEqual(state.workspaces[0].sessionIds, ["s1", "s2"]);
+    assert.equal(state.defaultWorkspaceId, "ws-v3");
+    // 反向索引透传解析后的主目录
+    const map = indexSessionWorkspace(state.workspaces);
+    assert.equal(map.get("s1").path, "D:\\proj-node");
+    assert.equal(map.get("s2").path, "D:\\proj-node");
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("readWorkspaceState 对 v3 缺失/畸形 environments 不抛异常，path 降级为空串", async () => {
+  const home = await makeHome();
+  try {
+    const cases = [
+      ["environments 整表缺席", {
+        environments: null,
+        workspaces: [{ id: "ws", title: "t", sessionIds: ["s"], path: "D:\\x" }],
+      }],
+      ["defaultEnvironmentId 指向不存在的环境", {
+        workspaces: [{ id: "ws", title: "t", sessionIds: ["s"], environmentId: "env-missing" }],
+      }],
+      ["defaultEnvironmentId 非字符串", {
+        workspaces: [{ id: "ws", title: "t", sessionIds: ["s"], environmentId: 7, path: "D:\\x" }],
+      }],
+      ["defaultEnvironmentId 为空字符串", {
+        workspaces: [{ id: "ws", title: "t", sessionIds: ["s"], environmentId: "" }],
+        environments: { "": { resources: [{ kind: "dir", path: "D:\\x" }] } },
+      }],
+      ["environment 记录为 null", {
+        workspaces: [{ id: "ws", title: "t", sessionIds: ["s"] }],
+        environments: { "env-ws": null },
+      }],
+      ["resources 不是数组", {
+        workspaces: [{ id: "ws", title: "t", sessionIds: ["s"], resources: { 0: { kind: "dir", path: "D:\\x" } } }],
+      }],
+      ["resources 里没有有效 dir 资源", {
+        workspaces: [{
+          id: "ws",
+          title: "t",
+          sessionIds: ["s"],
+          resources: [null, "x", { kind: "link", path: "D:\\x" }, { kind: "dir", path: "" }, { kind: "dir" }],
+        }],
+      }],
+    ];
+    for (const [label, fixture] of cases) {
+      await writeWorkspaceStateV3(home, fixture);
+      const state = await readWorkspaceState(home);
+      assert.equal(state.workspaces.length, 1, label);
+      assert.equal(state.workspaces[0].path, "", label);
+      assert.deepEqual(state.workspaces[0].sessionIds, ["s"], label);
+    }
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("readWorkspaceState 对 v3 非对象 environments（数组/字符串/数字）当作无环境表，path 降级为空串", async () => {
+  const home = await makeHome();
+  try {
+    const cases = [
+      // 数组带同名下标：若被当成对象，env id "0" 会解析出目录，所以这里能真正验证数组被排除
+      ["数组", "0", [{ resources: [{ kind: "dir", path: "D:\\from-array" }] }]],
+      ["字符串", "env-ws", "env-ws"],
+      ["数字", "env-ws", 7],
+    ];
+    for (const [label, environmentId, environments] of cases) {
+      const raw = {
+        unit: { name: "workspace", version: 3 },
+        tables: {
+          workspaces: { ws: { title: "t", defaultEnvironmentId: environmentId, sessionIds: ["s"] } },
+          environments,
+        },
+      };
+      await mkdir(join(home, "storages"), { recursive: true });
+      await writeFile(join(home, "storages", "workspace.json"), JSON.stringify(raw), "utf8");
+      const state = await readWorkspaceState(home);
+      assert.equal(state.workspaces.length, 1, label);
+      assert.equal(state.workspaces[0].path, "", label);
+      assert.deepEqual(state.workspaces[0].sessionIds, ["s"], label);
+    }
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("readWorkspaceState 在 v2 record.path 与 v3 environments 并存时优先取 record.path", async () => {
+  const home = await makeHome();
+  try {
+    await mkdir(join(home, "storages"), { recursive: true });
+    const raw = {
+      unit: { name: "workspace", version: 3 },
+      global: { defaultWorkspaceId: "ws" },
+      tables: {
+        workspaces: {
+          ws: { title: "t", path: "D:\\legacy-path", defaultEnvironmentId: "env-ws", sessionIds: ["s"] },
+        },
+        environments: {
+          "env-ws": { resources: [{ kind: "dir", path: "D:\\env-dir" }] },
+        },
+      },
+    };
+    await writeFile(join(home, "storages", "workspace.json"), JSON.stringify(raw), "utf8");
+    const state = await readWorkspaceState(home);
+    assert.equal(state.workspaces.length, 1);
+    assert.equal(state.workspaces[0].path, "D:\\legacy-path");
+    assert.equal(state.defaultWorkspaceId, "ws");
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("readWorkspaceState 对 v3 defaultEnvironmentId 非字符串且无 record.path 时 path 为空串", async () => {
+  const home = await makeHome();
+  try {
+    await mkdir(join(home, "storages"), { recursive: true });
+    const raw = {
+      unit: { name: "workspace", version: 3 },
+      tables: {
+        workspaces: { ws: { title: "t", defaultEnvironmentId: 7, sessionIds: ["s"] } },
+        // 数值 id 不做字符串强转：即便对象里有同名键 "7" 也不能命中
+        environments: { "7": { resources: [{ kind: "dir", path: "D:\\x" }] } },
+      },
+    };
+    await writeFile(join(home, "storages", "workspace.json"), JSON.stringify(raw), "utf8");
+    const state = await readWorkspaceState(home);
+    assert.equal(state.workspaces.length, 1);
+    assert.equal(state.workspaces[0].path, "");
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("readWorkspaceState 对缺字段的结构降级为空集合而非崩", async () => {
   const home = await makeHome();
   try {
     await mkdir(join(home, "storages"), { recursive: true });

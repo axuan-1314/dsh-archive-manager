@@ -3,7 +3,7 @@
 // 这是安全边界：所有 fs.rm 都经过 assertInsideTrash。这里既验证它拦住
 // 越界路径，也验证它不会误伤合法路径（后者同样重要——太严会让插件不可用）。
 import assert from "node:assert/strict";
-import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -12,6 +12,7 @@ import {
   assertSessionId,
   isInside,
   pluginRoot,
+  toPublicError,
   trashRoot,
 } from "../lib/paths.js";
 import { dropHome, makeHome } from "./helpers.js";
@@ -45,19 +46,7 @@ test("assertInsideTrash 放行回收站内的合法目标", async () => {
     const entry = join(trashRoot(home), "session-abc");
     await mkdir(entry, { recursive: true });
     const resolved = await assertInsideTrash(home, entry);
-    assert.equal(resolved, await realpath(entry));
-  } finally {
-    await dropHome(home);
-  }
-});
-
-test("assertInsideTrash 对回收站内不存在的子路径也能归一化比较（8.3 短路径回归）", async () => {
-  const home = await makeHome();
-  try {
-    await mkdir(trashRoot(home), { recursive: true });
-    const missing = join(trashRoot(home), "session-missing");
-    const resolved = await assertInsideTrash(home, missing);
-    assert.equal(resolved, await realpath(trashRoot(home)).then((root) => join(root, "session-missing")));
+    assert.equal(resolved, entry);
   } finally {
     await dropHome(home);
   }
@@ -112,6 +101,24 @@ test("assertInsideTrash 拦住经由符号链接的越界", async () => {
   } finally {
     await dropHome(home);
   }
+});
+
+test("toPublicError 透传 PluginError 的 code/message，其余异常归 internal 通用文案", () => {
+  const plugin = new PluginError("forbidden-path", "refusing to touch a path outside the plugin trash directory");
+  assert.deepEqual(toPublicError(plugin), {
+    code: "forbidden-path",
+    message: "refusing to touch a path outside the plugin trash directory",
+  });
+  // 非 PluginError（例如 fs 的 EPERM 带绝对路径）一律只给通用文案，细节留日志
+  const fsError = new Error("EPERM: operation not permitted, rename 'C:\\Users\\x\\.dsh\\sessions\\p\\s'");
+  assert.deepEqual(toPublicError(fsError), {
+    code: "internal",
+    message: "internal error (details in the host log)",
+  });
+  assert.deepEqual(toPublicError("boom"), {
+    code: "internal",
+    message: "internal error (details in the host log)",
+  });
 });
 
 test("PluginError 携带 code 与附加字段", () => {

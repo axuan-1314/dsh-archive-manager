@@ -3,8 +3,8 @@
 // 覆盖的是一类 node --check 抓不到的故障：createElement 参数拼错、首屏分支
 // 引用未定义变量、新增分支漏了 key。用最小 hooks 替身跑一遍首帧就够暴露它们。
 //
-// 断言只落在「结构性事实」上（骨架是否存在、加载态是否明确、tab 是否为两个），
-// 不固定具体文案 —— 文案会随产品调整，固定它只会制造无意义的失败。
+// 断言只落在「结构性事实」上（骨架在不在、加载态说没说清、tab 有没有两个），
+// 不锁具体文案 —— 文案会随产品调整，锁死它只会制造无意义的失败。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findAll, loadClient, renderPageOnce, walk } from "./client-loader.js";
@@ -19,7 +19,7 @@ test("client 导出 apply/inject 与两份测试接口", () => {
   assert.equal(typeof client.__internals.ArchiveManagerPage, "function");
 });
 
-test("首屏能完整渲染（未定义变量/参数拼错会在此暴露）", () => {
+test("首屏能完整渲染（未定义变量/参数拼错会在这里炸）", () => {
   const tree = renderPageOnce();
   assert.equal(typeof tree, "object");
   assert.match(tree.props.className, /dam-page/);
@@ -41,12 +41,14 @@ test("页面骨架：标题、统计 chips、两个 tab、一个 tabpanel", () =
   const tabs = nodes.filter((node) => node.props.role === "tab");
   assert.equal(tabs.length, 2, "归档 / 回收站两个 tab");
   assert.deepEqual(tabs.map((node) => node.props["aria-selected"]), ["true", "false"]);
+  assert.deepEqual(tabs.map((node) => node.props.id), ["dam-tab-archive", "dam-tab-trash"]);
   // tab 与 panel 的 aria 关联必须成对存在
   assert.deepEqual(tabs.map((node) => node.props["aria-controls"]), ["dam-panel-archive", "dam-panel-trash"]);
 
   const panels = nodes.filter((node) => node.props.role === "tabpanel");
   assert.equal(panels.length, 1, "一次只渲染一个 tabpanel");
   assert.equal(panels[0].props.id, "dam-panel-archive");
+  assert.equal(panels[0].props["aria-labelledby"], "dam-tab-archive", "tabpanel 用 aria-labelledby 指向对应 tab");
 });
 
 test("首屏不渲染确认条（没有任何在途操作）", () => {
@@ -93,7 +95,7 @@ test("__internals 不暴露内部状态或请求发起器", () => {
   assert.equal(client.__internals.useEndpoint, undefined);
 });
 
-test("findAll / walk 在畸形输入上不抛错", () => {
+test("findAll / walk 在畸形输入上不崩", () => {
   assert.deepEqual(walk(null), []);
   assert.deepEqual(walk(undefined), []);
   assert.deepEqual(findAll([], "div"), []);

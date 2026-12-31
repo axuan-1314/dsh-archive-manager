@@ -5,7 +5,7 @@
 ## 开发环境
 
 - Node.js `^22.19.0` 或 `>=24.0.0`（ESM，零运行时依赖，无构建步骤）
-- 适配的 DeepSeek Harness（兼容声明见 `package.json` 的 `dsh.compatibility`）
+- 适配的 DeepSeek Harness（兼容声明见 `package.json` 的 `engines.dsh`）
 
 ## 本地验证
 

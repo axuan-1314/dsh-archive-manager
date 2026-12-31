@@ -17,10 +17,10 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
 | `lib/store.js` | 只读 `workspace.json` 与 projcache 展示字段（标题、工作目录、创建时间），带进程内缓存。 |
 | `lib/trash.js` | 回收站：移入、列出、还原、永久删除、清空。 |
 | `lib/zstd.js` | 多帧 zstd 解帧、JSONL 解析、首条用户消息提取。 |
-| `lib/paths.js` | `DSH_HOME` 子路径定义、`sessionId` 白名单、路径边界判断、`PluginError`。 |
-| `client.js` | 浏览器半：两个插槽注册、归档/回收站页签、确认组件 `ConfirmStrip`、列表加载 hook `useEndpoint`、写操作互斥 `runExclusive`。 |
-| `scripts/smoke-readonly.mjs` | 对 `DSH_HOME` 执行只读接口调用，并校验插件目录零变更。 |
-| `scripts/diagnose-readonly.mjs` | 对比只读调用前后 `sessions/` 与 `storages/` 的文件变化并归类。 |
+| `lib/paths.js` | `DSH_HOME` 子路径定义、`sessionId` 白名单、路径边界判断、`PluginError` 与公开错误映射 `toPublicError`。 |
+| `client.js` | 浏览器半：两个插槽注册、归档/回收站页签（搜索、展开详情）、确认组件 `ConfirmStrip`（Escape/自动聚焦/关闭回焦）、列表加载 hook `useEndpoint`、写操作互斥 `runExclusive`、详情缓存 controller `createDetailController`、自动刷新。 |
+| `scripts/smoke-readonly.mjs` | 对 `DSH_HOME` 执行只读接口调用，并校验插件目录零变更；数据源缺失的断言按 SKIP 处理。 |
+| `scripts/diagnose-readonly.mjs` | 对比只读调用前后 `sessions/`、`storages/` 与 `archive-manager/` 的文件与目录变化并归类到宿主活动或插件写盘。 |
 
 ## 数据来源
 
@@ -30,7 +30,7 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
    - `global.archivedSessionIds`：归档集合。
    - `global.pinnedSessionIds`：置顶集合。
    - `global.defaultWorkspaceId`：默认工作区 ID。
-   - `tables.workspaces`：以工作区 ID 为键的对象（不是数组），每项包含 `path`、`title`、`sessionIds`。
+   - `tables.workspaces`：以工作区 ID 为键的对象（不是数组），每项包含 `title`、`sessionIds`；工作区目录取 `path`（storage v2），缺失时按 `defaultEnvironmentId` 从 `tables.environments[<id>].resources` 中取首个 `kind: "dir"` 的非空 `path`（DSH 0.4.0 storage v3）。
 2. `<DSH_HOME>/storages/session_projcache/sessions/<sessionId>.json`
    - 标题：`record.rows.title.val`，次选 `record.rows.titleInput.val.first.text`；去除开头的 `<system-reminder>…</system-reminder>` 块并截断到 120 字符。
    - 工作目录：`record.rows.workingDirectory.val`。
@@ -53,17 +53,21 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
    - `createdAt`：`projcache.identity.createdAt` → 日志文件 `birthtimeMs` → `null`；不解压日志。
    - `updatedAt`：日志文件 `mtimeMs`。
    - `title`：projcache 标题，缺失时以 `sessionId` 占位并置 `hasTitle: false`。
-   - `bytes`、`hasLog`：来自会话索引；日志目录存在但无日志文件时 `hasLog: true`、`bytes: 0`。
+   - `bytes`、`hasLog`、`hasDir`：来自会话索引；`hasLog` 严格表示日志文件 `session.v4.jsonl.zstd` 存在，`hasDir` 表示会话目录存在；目录存在但无日志文件时 `hasLog: false`、`hasDir: true`、`bytes: 0`、`updatedAt: null`。扫描时跳过 `<sessionId>.restoring-<uuid>` 还原临时目录。
 5. `query` 非空时对 `sessionId`、`title`、`cwd`、`workspaceTitle` 做小写子串匹配。
-6. 按 `updatedAt` 倒序排列，返回 `items`（默认最多 200 条，`limit` 上限 500）、`total` 与 `scannedAt`。
+6. 归档集合里「盘上无目录 + 回收站有同名负载」的记录被过滤（只在回收站页签显示）；`stats.archived` 使用同一可见性口径。
+7. 按 `updatedAt` 倒序排列，返回 `items`（默认最多 200 条，`limit` 上限 500）、`total` 与 `scannedAt`。
 
 ### 会话详情（`detail`）
 
-1. 用逐层 `readdir` 定位会话目录并 `stat` 日志文件，不建立全量索引。
-2. 文件大小不超过 64 KB 时直接全量读取；否则读取前 64 KB 解帧调用 `readJsonlZstdPrefix`。
-3. 前缀中取到首条用户消息时返回 `eventCountExact: false`，`eventCount` 只是前缀中的事件数；前缀中取不到首条消息时回落全量读取并返回 `eventCountExact: true`。
-4. `firstUserText` 只采用 `source.kind === "user"`（或缺少 `source`）的用户消息，跳过注入消息与带 `<system-reminder>` 前缀的内容，默认截断到 400 字符。
-5. 读盘或解码失败时仍返回 `ok: true`，错误信息放在 `value.error` 中，界面会显示具体原因。
+请求体支持互斥的 `{ sessionId }`（归档/盘上会话）或 `{ trashedId }`（回收站条目）；显式 `null` 视为未提供，同时给出非 null 的两个字段返回 400。
+
+1. `{ sessionId }`：用逐层 `readdir` 定位会话目录并 `stat` 日志文件，不建立全量索引；`hasLog !== true` 时直接返回软错误 `session log not found on disk`。
+2. `{ trashedId }`：经 `assertInsideTrash` 与 `realpath` 校验后只读 `<DSH_HOME>/archive-manager/trash/<trashedId>/session/session.v4.jsonl.zstd`，不触碰 `sessions/`；条目、负载或日志缺失时返回同样的软错误，越界链接按 403 `forbidden-path` 拒绝。
+3. 文件大小不超过 64 KB 时直接全量读取；否则读取前 64 KB 解帧调用 `readJsonlZstdPrefix`。
+4. 前缀中取到首条用户消息时返回 `eventCountExact: false`，`eventCount` 只是前缀中的事件数；前缀中取不到首条消息时回落全量读取并返回 `eventCountExact: true`。
+5. `firstUserText` 只采用 `source.kind === "user"`（或缺少 `source`）的用户消息，跳过注入消息与带 `<system-reminder>` 前缀的内容，默认截断到 400 字符。
+6. 读盘或解码失败时仍返回 `ok: true`，错误信息放在 `value.error` 中（公开文案不含绝对路径与原始 fs 细节），界面会显示原因并提供「重试」。
 
 ### 软删（`trash`）
 
@@ -74,12 +78,12 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
    - 带 `stopActivity: true` 时调用 `activity.stop(sessionId)` 后继续。
    - 否则调用 `activity.probe(sessionId)`；有活动时返回 409 `session-active`，错误对象附带 `activity` 明细，不移动任何文件。
 4. `moveToTrash`：
-   - 定位会话目录，不存在时抛出 `not-found`。
-   - 回收站中已存在同名目录时抛出 `trash-exists`，不覆盖。
-   - 先计算字节数、原始相对路径与标题；创建目标目录后 `rename` 会话目录到 `trash/<sessionId>/session`。
-   - `rename` 返回 `EXDEV` 时回退为复制、校验字节数、删除源目录；复制失败时清理半成品。
+   - 定位会话目录，不存在时抛出 `not-found`；只有空目录（`hasLog: false`）时仍可整体搬走（bytes 0）。
+   - 先计算字节数、原始相对路径与标题，然后用不带 `recursive` 的 `mkdir(target)` 原子抢占 `trash/<sessionId>`；已存在时抛 `trash-exists`，不覆盖；同一会话并发软删只有一方成功。
+   - `rename` 会话目录到 `trash/<sessionId>/session`；非 EXDEV 失败只清理本次请求创建的 target 目录。
+   - `rename` 返回 `EXDEV` 时回退为复制、校验字节数、删除源目录；复制/校验失败只清理本次 target；删源失败时保留回收站副本，避免丢失唯一完整副本；清理本次临时路径失败时把 `cleanupError` 挂到原错并写入日志。
    - 移动成功后原子写入 `meta.json`（先写 `.tmp` 再 `rename`）。
-5. **不写归档集合与工作区记录**。归档会话继续留在归档集合中（归档列表显示为「日志缺失」），避免 `unarchiveSession` 把已删除会话放回工作区列表；未归档会话（仅 API 可达）记录警告，其工作区槽位由宿主重启后自行过滤。
+5. **不写归档集合与工作区记录**。归档记录继续留在归档集合中但归档列表隐藏（只在回收站页签显示）；未归档会话（仅 API 可达）记录警告，其工作区槽位由宿主重启后自行过滤。
 
 ### 批量软删（`trash/all`）
 
@@ -88,25 +92,25 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
 3. 逐条处理：
    - `hasLog === false` 记入 `skipped[{ reason: "no-log" }]`。
    - 活动检查同单条：`stopActivity: true` 时直接停止；否则有活动记入 `skipped[{ reason: "session-active", activity }]`。
-   - 复用 `collectArchived` 的会话索引调用 `moveToTrash`；单条失败记入 `failed` 并继续处理其余条目。
+   - 复用 `collectArchived` 的会话索引调用 `moveToTrash`；活动探针/停止抛错或单条移动失败都记入 `failed`（经公开错误映射）并继续处理其余条目，原始错误同时写入宿主 error 日志。
 4. 返回 `requested`、`trashed`、`bytes`、`skipped`、`failed`；内部使用的 `trashedIds` 不返回给客户端。
 
 ### 恢复与回收站还原
 
-- `restore`：要求 `workspaceRegistry` 可用，调用 `unarchiveSession(sessionId)`，返回 `sessionId` 与最新 `archivedSessionIds`。
-- `trash/restore`：要求 `workspaceRegistry` 可用（在移动文件之前检查）。读取 `meta.json` 校验 `relPath` 与 `session/` 负载，目标位置已存在时返回 409 `target-exists`；`rename` 回原位后删除回收站条目；若 `wasArchived` 为 `true`，调用 `archiveSession` 恢复归档状态。
+- `restore`：先要求 `workspaceRegistry` 可用（缺失时 500 `no-registry`），再检查会话日志文件存在；盘上无日志（含只有空目录）时返回 409 `no-log`，不调用 `unarchiveSession`；正常时调用 `unarchiveSession(sessionId)`，返回 `sessionId` 与最新 `archivedSessionIds`。
+- `trash/restore`：要求 `workspaceRegistry` 可用（在移动文件之前检查）。读取 `meta.json` 并校验：`relPath` 不得为绝对路径、不得越出 `sessions/` 真实根目录，且父目录及其祖先经 `realish` 后仍在根内（拒绝根内 junction/symlink 穿透）；非法 `meta.sessionId` 按 `trash-corrupt`；目标位置已存在返回 409 `target-exists`。跨盘（EXDEV）回退为复制到目标同目录的唯一 staging 临时目录、字节数校验后 `rename` 原子发布，失败只清本次 staging，不删除已存在目标。发布成功后删除回收站条目；若 `wasArchived` 为 `true`，调用 `archiveSession` 恢复归档状态：该调用失败不返回 500，而是返回 `ok: true` 与 `{ sessionId, archivedSessionIds, wasArchived: true, archiveError: { code, message } }` 部分成功回执。
 
 ### 永久删除与清空
 
-- `trash/purge`：校验条目路径位于回收站内且不是回收站根，统计字节数后 `fs.rm` 删除回收站条目。
-- `trash/empty`：必须带 `confirm: true`；逐条调用 `purgeTrashed`，单条失败不中断，返回 `deleted`、`bytes`、`failed`。
+- `trash/purge`：校验条目路径位于回收站内且不是回收站根，统计字节数后 `fs.rm` 删除回收站条目；随后经 `workspaceRegistry` 摘除归档记录与工作区槽位，回报 `recordCleanup: { archiveRemoved, slotsDetached, error }`（registry 缺失或失败不阻塞删除，错误如实回报）。
+- `trash/empty`：必须带 `confirm: true`；逐条调用 `purgeTrashed` 并在负载删除后摘除归档记录与槽位，单条失败不中断；原始异常写入宿主 error 日志，失败条目经 `toPublicError` 返回 `{ trashedId, code, message }`；同步回报 `recordCleanups[]` 与 `recordCleanupFailed[]`。
 
 ### 清理孤儿记录（`orphans/remove`）
 
 1. 必须带 `confirm: true`，且 `workspaceRegistry` 可用。
 2. 用 `collectArchived` 计算两类目标：
-   - **归档孤儿**：归档集合中 `hasLog === false` 的条目。
-   - **工作区残留槽位**：工作区 `sessionIds` 中磁盘上没有日志目录的 ID。其中不在归档集合里的部分即历史软删残留的槽位。
+   - **归档孤儿**：归档集合中 `hasLog === false` 的条目（含只有空目录没有日志文件的会话）。
+   - **工作区残留槽位**：工作区 `sessionIds` 中磁盘上没有日志文件（`files.get(id)?.hasLog !== true`）的 ID。其中不在归档集合里的部分即历史软删残留的槽位。
 3. 请求参数：`all: true` 时目标为两类集合的并集；否则使用 `sessionId` 或 `sessionIds` 数组，并逐个做白名单校验。
 4. 逐条处理：
    - 既不是归档孤儿也不在工作区槽位表中时记入 `skipped[{ reason: "not-orphan" }]`。
@@ -118,7 +122,7 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
 
 ### 统计（`stats`）
 
-返回 `archived`（经 `filterArchivedIds` 过滤后的归档数，与 `list.total` 同源）、`trashed`、`trashBytes`、`totalSessions`（会话索引大小）、`workspaces`（工作区数量）。
+返回 `archived`（经 `filterArchivedIds` 过滤并按与 `list.total` 相同的可见性口径排除回收站隐藏记录后的归档数）、`trashed`、`trashBytes`、`totalSessions`（会话目录数，按目录计且不含还原 staging 目录）、`workspaces`（工作区数量）。
 
 ## 接口契约
 
@@ -130,15 +134,15 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
 | 路径 | 请求体 | 成功响应 `value` |
 | --- | --- | --- |
 | `list` | `{ query?: string, limit?: number }` | `{ items: ArchivedItem[], total: number, scannedAt: number }` |
-| `detail` | `{ sessionId: string }` | `{ firstUserMessage: string \| null, eventCount: number \| null, eventCountExact: boolean, header: object \| null, error?: string }` |
-| `restore` | `{ sessionId: string }` | `{ sessionId: string, archivedSessionIds: string[] }` |
+| `detail` | `{ sessionId?: string, trashedId?: string }`（互斥；显式 `null` 视为未提供） | `{ firstUserMessage: string \| null, eventCount: number \| null, eventCountExact: boolean, header: object \| null, error?: string }` |
+| `restore` | `{ sessionId: string }` | `{ sessionId: string, archivedSessionIds: string[] }`；盘上无日志返回 409 `no-log` |
 | `orphans/remove` | `{ confirm: true, sessionId?: string, sessionIds?: string[], all?: boolean }` | `{ removed: string[], skipped: Array<{ sessionId: string, reason: "not-orphan" \| "in-trash" }>, failed: Array<{ sessionId: string, code: string, message: string }>, archivedSessionIds: string[] }` |
 | `trash` | `{ sessionId: string, stopActivity?: boolean }` | `{ trashedId: string, bytes: number, wasArchived: boolean }` |
 | `trash/list` | `{}` | `{ entries: TrashEntry[], totalBytes: number }` |
 | `trash/all` | `{ confirm: true, query?: string, stopActivity?: boolean }` | `{ requested: number, trashed: number, bytes: number, skipped: Array<{ sessionId: string, reason: "session-active" \| "no-log", activity?: unknown[] }>, failed: Array<{ sessionId: string, code: string, message: string }> }` |
-| `trash/restore` | `{ trashedId: string }` | `{ sessionId: string, archivedSessionIds: string[] }` |
-| `trash/purge` | `{ trashedId: string }` | `{ deleted: true, bytes: number }` |
-| `trash/empty` | `{ confirm: true }` | `{ deleted: number, bytes: number, failed: Array<{ trashedId: string, message: string }> }` |
+| `trash/restore` | `{ trashedId: string }` | `{ sessionId: string, archivedSessionIds: string[], wasArchived: boolean, archiveError: { code: string, message: string } \| null }` |
+| `trash/purge` | `{ trashedId: string }` | `{ deleted: true, bytes: number, recordCleanup: { archiveRemoved: boolean, slotsDetached: string[], error: { code: string, message: string } \| null } }` |
+| `trash/empty` | `{ confirm: true }` | `{ deleted: number, bytes: number, failed: Array<{ trashedId: string, code: string, message: string }>, recordCleanups: object[], recordCleanupFailed: object[] }` |
 | `stats` | `{}` | `{ archived: number, trashed: number, trashBytes: number, totalSessions: number, workspaces: number }` |
 
 ```ts
@@ -154,7 +158,8 @@ interface ArchivedItem {
   updatedAt: number | null         // 毫秒
   bytes: number
   pinned: boolean
-  hasLog: boolean
+  hasLog: boolean                  // 仅日志文件 session.v4.jsonl.zstd 存在时为 true
+  hasDir: boolean                  // 会话目录存在时为 true（含只有空目录的情况）
 }
 
 interface TrashEntry {
@@ -175,14 +180,15 @@ interface TrashEntry {
 
 | 错误码 | HTTP 状态码 | 说明 |
 | --- | --- | --- |
-| `bad-request` | 400 | 请求体不是合法 JSON 对象、`sessionId` 不合法或缺少必要参数。 |
+| `bad-request` | 400 | 请求体不是合法 JSON 对象、`sessionId` 不合法、`detail` 同时给出 `sessionId` 与 `trashedId` 或缺少必要参数。 |
 | `confirm-required` | 400 | `trash/all`、`trash/empty`、`orphans/remove` 缺少布尔值 `confirm: true`。 |
-| `forbidden-path` | 403 | 目标路径不在允许的目录范围内。 |
+| `forbidden-path` | 403 | 目标路径不在允许的目录范围内（含 `relPath` 越界、经根内目录链接穿透、`detail { trashedId }` 回收站负载越界）。 |
 | `not-found` | 404 | 会话日志目录或回收站条目不存在。 |
-| `trash-exists` | 409 | 回收站中已存在同名条目。 |
+| `trash-exists` | 409 | 回收站中已存在同名条目（原子 `mkdir` 抢占失败）。 |
 | `target-exists` | 409 | 还原目标位置已存在目录。 |
 | `session-active` | 409 | 会话有正在进行的活动，错误对象附带 `activity` 数组。 |
-| `no-registry`、`no-sessions`、`no-state`、`bad-state`、`trash-corrupt`、`no-workspace`、`copy-mismatch`、`internal` | 500 | 服务端状态或宿主能力缺失；错误消息不回传内部绝对路径，真实原因写入宿主日志。 |
+| `no-log` | 409 | `restore` 的目标在盘上没有日志文件（含只有空目录），应改用 `orphans/remove` 清理记录。 |
+| `no-registry`、`no-sessions`、`no-state`、`bad-state`、`trash-corrupt`、`no-workspace`、`copy-mismatch`、`internal` | 500 | 服务端状态或宿主能力缺失；公开错误消息不含内部绝对路径或原始 fs 细节，原始错误通过 `cause` 写入宿主日志。 |
 
 错误响应只转发 `EXTRA_ERROR_FIELDS` 白名单中的附加字段（当前为 `activity`），普通异常仅返回 `internal error (details in the host log)`。
 
@@ -214,6 +220,9 @@ interface TrashEntry {
 - `realish` 对存在的路径取 `realpath`，不存在时回落到 `resolve` 后的路径，用于统一比较。
 - `assertInsideTrash(home, candidate)` 是永久删除的最后一道检查：目标 `realpath` 后必须位于回收站根目录内，且不能等于回收站根目录本身。
 - 永久删除、清空、还原、还原目标检查、回收站同名检查均以 `assertInsideTrash` 或 `sessionId` 白名单为前提。
+- `restoreFromTrash` 还原目标：`meta.relPath` 不得为绝对路径、按 `realish(sessionsRoot)` 解析后必须位于 sessions 真实根内且不能等于根自身；同时逐级检查父目录祖先经 `realish` 后仍在根内，拒绝根内 junction/symlink 穿透；`meta.sessionId` 若为字符串必须通过 `isSafeSessionId`，否则按 `trash-corrupt` 拒绝。
+- `readTrashDetail`（`detail { trashedId }`）只读回收站条目内 `session/session.v4.jsonl.zstd`，经 `assertInsideTrash` 与 `realpath` 后再次校验仍在回收站真实根内。
+- 公开错误统一走 `toPublicError`/`fail` 映射：`PluginError` 消息不包含绝对路径或原始 fs 细节，其它异常返回 `internal error (details in the host log)` 并把原错写入宿主 error 日志；`cleanupError` 附在原错上，即使主错是 4xx 也记日志。
 - 活动探针在 provider 抛错时不吞异常（判断不了是否有活动就不移动文件，由路由层转为 5xx）；停止活动失败只逐条警告后继续，避免个别 provider 故障永久阻塞删除。
 - 与归档集合相关的写入：
   - `restore`、`trash/restore`、`orphans/remove` 在动手前检查 `workspaceRegistry` 是否具备 `archiveSession` / `unarchiveSession`；缺失时返回 500 `no-registry`。
@@ -227,16 +236,18 @@ interface TrashEntry {
   - `sidebar.panellist`：`id: "dsh-archive-manager"`、`order: 30`、`label: "归档"`，图标为内联 SVG（遵循 `currentColor` 与 `size` 属性）。
   - `main`：`key: "dsh-archive-manager"`，渲染 `ArchiveManagerPage`。
 - API 请求统一走 `callApi`：相对路径 `api/dsh-archive-manager/...`（不带前导斜杠），`credentials: "same-origin"`，统一解析 `{ ok, value | error }`，保留错误码与 `activity` 明细。
-- `ConfirmStrip`：八处确认共用（恢复、移入回收站、永久删除、回收站还原、全部移入、清空回收站、清理单条记录、批量清理）。`panel` 控制行内条或独立面板，`tone: "danger"` 控制危险配色，`checkbox`、`word`、`error`、`actions` 按需渲染；错误行就地显示在确认区域内。
-- `useEndpoint`：归档列表、回收站列表与统计共用。递增序号丢弃过期响应，卸载后不更新状态，失败时保留上一次的 `value`，仅成功响应触发 `onSuccess`。
-- `runExclusive`：七个写操作共用，同一时间只允许一个写操作在途，结束后在仍挂载时解锁。
+- `ConfirmStrip`：八处确认共用（恢复、移入回收站、永久删除、回收站还原、全部移入、清空回收站、清理单条记录、批量清理）。`panel` 控制行内条或独立面板，`tone: "danger"` 控制危险配色，`checkbox`、`word`、`error`、`actions` 按需渲染；错误行就地显示在确认区域内。支持 Escape 取消（`cancelDisabled` 时吞掉事件但不取消）、打开时自动聚焦确认词输入框或取消按钮、关闭后焦点回到仍连接的触发元素（`beginConfirm` 记录）。
+- `useEndpoint`：归档列表、回收站列表与统计共用。递增序号丢弃过期响应，卸载后不更新状态，失败时保留上一次的 `value`，仅成功响应触发 `onSuccess`；`reloadQuiet` 用于后台静默刷新不闪 loading。
+- `runExclusive`：七个写操作共用，同一时间只允许一个写操作在途，结束后在仍挂载时解锁；写操作在途时禁止切换页签并锁定搜索框。
+- `createDetailController`：详情缓存与在途请求 controller（页面内纯工厂，`__pure` 导出）：`session:<id>` / `trash:<id>` 复合缓存键，每次 open（含缓存命中）与 close 都递增序号作废旧响应，软错误不缓存，重试先删缓存再请求。
 - 页面状态：
-  - 归档查询有 150 ms 防抖；`archiveQueryApplied` 记录当前列表对应的查询词，用于批量移入面板的就绪校验。
+  - 归档查询有 150 ms 防抖；`archiveQueryApplied` 记录当前列表对应的查询词，用于批量移入面板的就绪校验；搜索命中超过 200 条时显示全量命中数与截断提示。
   - 批量移入在打开面板时固定 `query`；列表尚未跟上当前查询时禁用确认词输入框与确认按钮。
-  - 详情按 `sessionId` 缓存在内存中；展开行时按需请求 `detail`。
-  - 统计失败不阻塞页面，顶部显示「统计不可用」。
+  - 回收站页签支持按标题/目录/会话 ID 过滤已加载条目（`filterTrashEntries`），行可展开详情并使用 `{ trashedId }` 请求 `detail`；归档与回收站缓存键隔离。
+  - 归档页打开期间订阅宿主 workspaces 快照，侧栏归档/取消归档即时刷新；另有 5 秒兜底轮询与 window `focus`/`visibilitychange` 补刷；确认面板打开、写操作在途或页面隐藏时暂停。
+  - 统计失败不阻塞页面，顶部显示「统计不可用」；单条操作失败在确认条内联显示原因。
   - 所有成功操作以 toast 显示结果并刷新列表；破坏性操作不采用乐观更新。
-- 导出：`apply`、`inject`；`__pure`（`formatBytes`、`formatRelative`、`formatDateTime`、`shortId`、`titleOf`、`countText`、`releasedText`、`activityText`、`describeError`）；`__internals`（`ConfirmStrip`、`ArchiveManagerPage`）。后两者供测试使用，宿主只读取 `apply` 与 `inject`。
+- 导出：`apply`、`inject`；`__pure`（纯函数与 `createDetailController`、`detailSoftError`、`archiveCountLabel`、`filterTrashEntries`、`trashCountLabel`、`orphanScopeText`、`trashRestoreArchiveError`、`trashRestoreSuccessText` 等）；`__internals`（`ConfirmStrip`、`ArchiveManagerPage`）。后两者供测试使用，宿主只读取 `apply` 与 `inject`。
 
 ## 缓存与性能约束
 

@@ -1,4 +1,4 @@
-// dsh-archive-manager 客户端部分 —— 归档管理面板（「归档 / 回收站」两个 tab）。
+// dsh-archive-manager client 半边 —— 归档管理面板（「归档 / 回收站」两个 tab）。
 //
 // 职责（单文件）：
 //   · sidebar.panellist（id=dsh-archive-manager, order=30, label="归档"）：侧栏图标。
@@ -6,12 +6,14 @@
 //       归档 tab —— 搜索（150ms 防抖）、列表（标题 · 目录 · 大小 · 相对时间 · 所属工作区）、
 //         行内展开详情（首条用户消息 + 事件数）、「恢复」二次确认、「移入回收站」二次确认
 //         （附「先停止该会话的活动」勾选，对应契约的 stopActivity）。
-//       回收站 tab —— 列表、「还原」、「永久删除」二次确认（文案写明不可恢复）、
-//         右上「清空回收站」（必须手输确认词「清空」才解锁按钮）。
+//       回收站 tab —— 搜索（纯前端过滤已加载条目）、列表、行内展开详情（detail 以 {trashedId} 请求）、
+//         「还原」、「永久删除」二次确认（文案写明不可恢复）、
+//         右上「清空回收站」（必须手输确认词「清空」才解锁按钮，始终按全量条目计）。
 //       顶部统计条（stats 端点）；所有破坏性操作成功后 toast 报**实际释放字节数**并刷新两个列表。
 //
 // 几处复用（都在本文件内，不跨插件）：
-//   · ConfirmStrip —— 八处确认共用一个组件，靠 props 区分文案/确认词/配色
+//   · ConfirmStrip —— 八处确认共用一个组件，靠 props 区分文案/确认词/配色；Escape 取消、
+//       打开时焦点移入（可用确认词输入框否则取消按钮），关闭后由页面还原到触发元素
 //   · useEndpoint  —— 三个列表共用一套「序号挡旧响应 + 卸载防线 + 刷新」
 //   · runExclusive —— 七个破坏性操作共用「全局只允许一个在途 + 结束后解锁」
 //
@@ -20,13 +22,13 @@
 //   ② fetch 用相对路径 "api/dsh-archive-manager/..."（**不带前导斜杠**）：页面被反代到子路径时
 //      同样成立；同源请求自动带 cookie，不手拼域名也不手拼 /api 绝对路径。
 //   ③ 不做乐观更新：归档集合与回收站目录是同一份盘上事实，一律「先写后端 → 再按后端真值刷新」。
-//      宁可稍慢刷新，也不要显示"已恢复"却发现会话未变动。
+//      宁可慢一拍，也不要显示"已恢复"却发现会话没动。
 //   ④ 破坏性操作一律行内二次确认，不用 window.confirm：主面板是内嵌 web 面板，原生弹窗脱离主题、
 //      也不能在按钮旁写清"释放多少字节 / 不可恢复"，而行内确认条两件事都能做到。
 //   ⑤ 卸载防线：所有异步回调先读 aliveRef，卸载后不再 setState；列表/详情请求另配递增序号，
-//      只认最后一次（搜索连打时旧响应不得覆盖新结果）。这两条集中在 useEndpoint。
-//   ⑥ 详情按 sessionId 缓存在内存：detail 端点要按魔数切帧解压多帧 zstd（见 docs/DESIGN.md），
-//      同一行反复展开不应重复承担这份开销。
+//      只认最后一次（搜索连打时旧响应不得覆盖新结果）。这两条现在集中在 useEndpoint。
+//   ⑥ 详情按 sessionId 缓存在内存：detail 端点要按魔数切帧解压多帧 zstd，
+//      同一行反复展开不该反复付这份成本。
 window.__ModuleLoader__.load({
   id: "dsh-archive-manager",
   factory: (require) => {
@@ -38,16 +40,17 @@ window.__ModuleLoader__.load({
 
     //#region 常量（契约阈值集中放这里，改口径只改一处）
     const API_PREFIX = "api/dsh-archive-manager/"; // 相对路径：不带前导斜杠
-    // 显示字段缓存命中后，一次 list 通常很快；150ms 足以合并连续输入，
-    // 又不会明显增加搜索延迟
+    // 防抖窗口集中由 SEARCH_DEBOUNCE_MS 控制（150ms）：后端热起来后一次 list 只有几十毫秒，
+    // 窗口再长就成了搜索延迟的主要来源；150ms 仍然足够挡掉连打
     const SEARCH_DEBOUNCE_MS = 150;
     const LIST_LIMIT = 200; // 单次最多拉多少条（后端可再收紧）；超出部分如实提示走搜索
     const TOAST_MS = 4200;
     const TOAST_ERR_MS = 7000;
     const CLOCK_TICK_MS = 30000; // 相对时间每隔半分钟重算一次（"3 分钟前"不该停在打开页面那一刻）
+    const AUTO_REFRESH_MS = 5000; // 面板打开期间的兜底自动刷新间隔（宿主订阅不可用或漏事件时靠它）
     const EMPTY_CONFIRM_WORD = "清空"; // 清空回收站的确认词
     // 「全部移入回收站」的确认词。比清空回收站多一个字：这条动作一次搬走整个
-    // 归档集合（几十到几百条），比清空回收站更需要防止误操作。
+    // 归档集合（几十到几百条），比清空回收站更该拦住手滑。
     const TRASH_ALL_CONFIRM_WORD = "全部移入";
     //#endregion
 
@@ -72,7 +75,9 @@ window.__ModuleLoader__.load({
       ".dam-tabs{display:flex;gap:2px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2))}",
       ".dam-tab{position:relative;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#a0a0a6);" +
         "font-family:inherit;font-size:13px;padding:7px 12px 9px;cursor:pointer;border-radius:6px 6px 0 0}",
-      ".dam-tab:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary,#e6e6e6)}",
+      ".dam-tab:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary,#e6e6e6)}",
+      // 写操作在途时禁止切 tab（见按钮上的 disabled）：灰显并去掉手型光标
+      ".dam-tab:disabled{opacity:.45;cursor:default}",
       ".dam-tab[aria-selected=true]{color:var(--dsw-alias-label-primary,#e6e6e6);font-weight:600}",
       ".dam-tab[aria-selected=true]::after{content:'';position:absolute;left:8px;right:8px;bottom:-1px;height:2px;" +
         "border-radius:2px;background:var(--dsw-alias-brand-primary,#4a7dfc)}",
@@ -91,8 +96,10 @@ window.__ModuleLoader__.load({
       ".dam-searchInp{padding-right:32px}",
       ".dam-searchClear{position:absolute;right:4px;top:50%;transform:translateY(-50%);border:0;background:transparent;" +
         "color:var(--dsw-alias-label-secondary,#a0a0a6);font-size:15px;line-height:1;padding:4px 6px;border-radius:6px;cursor:pointer}",
-      ".dam-searchClear:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));" +
+      ".dam-searchClear:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));" +
         "color:var(--dsw-alias-label-primary,#e6e6e6)}",
+      // 确认条打开或写操作在途时清空按钮跟着禁用：灰显并去掉手型光标
+      ".dam-searchClear:disabled{opacity:.45;cursor:default}",
       ".dam-toolbarRight{display:flex;align-items:center;gap:10px;margin-left:auto}",
       ".dam-hint{font-size:12px;color:var(--dsw-alias-label-secondary,#a0a0a6)}",
       ".dam-btn{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:transparent;" +
@@ -120,15 +127,16 @@ window.__ModuleLoader__.load({
       ".dam-rowMain:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4a7dfc);outline-offset:3px}",
       ".dam-rowTitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary,#e6e6e6);" +
         "overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
-      // 无标题条目：颜色弱化 + 斜体，用于区分「用户实际输入的标题」与「没有标题」
+      // 无标题条目：颜色降级 + 斜体，一眼能区分「用户真这么起名」与「压根没标题」
       ".dam-rowTitleUntitled{font-weight:500;font-style:italic;color:var(--dsw-alias-label-tertiary,#7c7c82)}",
-      ".dam-rowMeta{display:flex;align-items:center;gap:6px;font-size:12px;min-width:0;" +
+      ".dam-rowMeta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;min-width:0;" +
         "color:var(--dsw-alias-label-secondary,#a0a0a6)}",
       ".dam-cwd{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;max-width:42%;" +
         "overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
       ".dam-sep{color:var(--dsw-alias-label-tertiary,#7c7c82)}",
       ".dam-num{font-variant-numeric:tabular-nums}",
-      ".dam-badge{font-size:11px;padding:0 6px;border-radius:99px;white-space:nowrap;" +
+      ".dam-badge{font-size:11px;padding:0 6px;border-radius:99px;white-space:nowrap;max-width:100%;" +
+        "overflow:hidden;text-overflow:ellipsis;" +
         "background:var(--dsw-alias-bg-l2,rgba(128,128,128,.18));color:var(--dsw-alias-label-secondary,#a0a0a6)}",
       ".dam-badgeWarn{background:rgba(209,160,63,.18);color:var(--dsw-alias-state-warn-label,#d1a03f)}",
       ".dam-rowActions{display:flex;gap:6px;flex:none}",
@@ -136,6 +144,7 @@ window.__ModuleLoader__.load({
         "display:flex;flex-direction:column;gap:6px;background:var(--dsw-alias-bg-l2,rgba(0,0,0,.14))}",
       ".dam-detailHead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;" +
         "color:var(--dsw-alias-label-secondary,#a0a0a6)}",
+      ".dam-detailHint{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
       ".dam-detailLabel{font-weight:600;color:var(--dsw-alias-label-primary,#e6e6e6)}",
       ".dam-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px}",
       ".dam-msg{margin:0;padding:8px 10px;border-radius:8px;font-family:inherit;font-size:12px;line-height:1.6;" +
@@ -189,7 +198,7 @@ window.__ModuleLoader__.load({
     }
     //#endregion
 
-    //#region 纯函数（无副作用，便于单元测试与复用）
+    //#region 纯函数（无副作用，便于 review / 单测）
     // 字节数：B 档取整（"3.0 B" 没有意义），KB 以上一位小数（8.55MB 读作 8.6 MB）
     function formatBytes(bytes) {
       const value = Number(bytes);
@@ -242,9 +251,9 @@ window.__ModuleLoader__.load({
     }
 
     // 标题回落顺序与后端一致：标题 → 会话 id（回收站条目两种 id 都试）。
-    // 后端在没有缓存标题时把 title 填成 sessionId 并置 hasTitle=false（空会话的
-    // projcache 里 title.val 与 titleInput.first 都可能为 null）。这种情况下
-    // uuid 不是用户命名的标题，应显式标成「无标题」而不是当作标题显示。
+    // 后端在没有缓存标题时把 title 填成 sessionId 并置 hasTitle=false（实测：5 条
+    // 空会话的 projcache 里 title.val 与 titleInput.first 都是 null）。那种情况下
+    // uuid 不是用户起的名字，要显式标成「无标题」而不是当成标题印出来。
     function titleOf(entry) {
       const id = entry && typeof entry.sessionId === "string" && entry.sessionId.length > 0
         ? entry.sessionId
@@ -271,17 +280,123 @@ window.__ModuleLoader__.load({
     }
 
     // 破坏性操作的成功文案里，「释放多少」必须来自后端返回值（trash/purge、trash/empty 的 value.bytes）。
-    // 后端没回报数字时明说没拿到，绝不用列表里那份 bytes 代替实际释放量。
+    // 后端没回报数字时明说没拿到，绝不用列表里那份 bytes 冒充实际释放量。
     function releasedText(bytes) {
       const n = Number(bytes);
       if (!Number.isFinite(n) || n < 0) return "释放字节数未由后端回报";
       return "释放 " + formatBytes(n);
     }
 
-    // 把后端 409 带回的 activity 明细转换成可读文本（如 "turn"、"turn、tool"）。
+    // 详情接口的「软错误」：后端在解压/读盘失败时仍回 ok:true，把原因放在 value.error。
+    // 返回去掉首尾空白的原因（非空字符串才算），否则 null。软错误响应不能进详情缓存
+    // （否则「重试」永远拿到同一份失败结果），但界面要照常展示原因。
+    function detailSoftError(value) {
+      if (value === null || typeof value !== "object") return null;
+      if (typeof value.error !== "string") return null;
+      const message = value.error.trim();
+      return message.length > 0 ? message : null;
+    }
+
+    // 归档工具栏计数文案。搜索命中被 LIST_LIMIT 截断时，必须同时报出后端给的
+    // 命中总数与已列出条数，不能只印可见条数让用户以为只匹配了这么多。
+    function archiveCountLabel(shown, total, query) {
+      if (typeof query === "string" && query.length > 0) {
+        // 用户已经在搜索了：再说「用搜索缩小范围」别扭，改成「用更精确的关键词」
+        if (total > shown) return "匹配 " + total + " 条 · 已列出 " + shown + " 条（用更精确的关键词缩小范围）";
+        return "匹配 " + shown + " 条";
+      }
+      if (total > shown) return "共 " + total + " 条 · 已列出 " + shown + " 条（用搜索缩小范围）";
+      return "共 " + total + " 条";
+    }
+
+    // 当前可见列表里日志缺失（hasLog === false）的条数，用于批量清理孤儿确认面板
+    // 的参考数字。最终目标仍由后端全量重算，这里只帮用户对上号。
+    function countNoLogItems(items) {
+      if (!Array.isArray(items)) return 0;
+      let count = 0;
+      for (const item of items) {
+        if (item !== null && typeof item === "object" && item.hasLog === false) count += 1;
+      }
+      return count;
+    }
+
+    // 批量清理孤儿确认面板的范围说明。archiveItems === null 表示列表尚未加载
+    // （或首次 list 失败）：这时不能报「当前列表可见 0 条」——那不是 0 条，只是还没拿到；
+    // 只有列表已加载（数组）才给可见参考数，并始终说明最终目标由后端全量重算。
+    function orphanScopeText(items) {
+      if (items === null || items === undefined) {
+        return "列表尚未加载，最终目标由后端全量重算（不受当前搜索范围影响）；" +
+          "有日志的会话不会被改动。已移入回收站的归档会话不在本列表显示，";
+      }
+      return "当前列表可见 " + countNoLogItems(items) + " 条日志缺失记录；最终目标由后端全量重算，可能更多，" +
+        "不受当前搜索范围影响；有日志的会话不会被改动。已移入回收站的归档会话不在本列表显示，";
+    }
+
+    // 回收站搜索（纯前端过滤已加载的条目）：对标题、目录、会话 ID 与回收站条目 ID
+    // 做小写子串匹配；trim 后为空的查询不过滤。标题走 titleOf，无标题条目按回落 id 也能搜到。
+    function trashEntryMatches(entry, needle) {
+      if (entry === null || typeof entry !== "object") return false;
+      const fields = [titleOf(entry), entry.cwd, entry.sessionId, entry.trashedId];
+      for (const field of fields) {
+        if (typeof field === "string" && field.toLowerCase().indexOf(needle) !== -1) return true;
+      }
+      return false;
+    }
+
+    function filterTrashEntries(entries, query) {
+      const list = Array.isArray(entries) ? entries : [];
+      const needle = typeof query === "string" ? query.trim().toLowerCase() : "";
+      if (needle.length === 0) return list;
+      return list.filter((entry) => trashEntryMatches(entry, needle));
+    }
+
+    // 回收站工具栏计数文案：无搜索词保持「共 N 条 · 占用 X」；有搜索词时同时报
+    // 命中数 M 与全量 N —— 清空回收站始终作用于全量，不能被搜索范围缩小。
+    function trashCountLabel(matched, total, bytesText, query) {
+      if (typeof query === "string" && query.trim().length > 0) {
+        return "匹配 " + matched + " 条 · 共 " + total + " 条 · 占用 " + bytesText;
+      }
+      return "共 " + total + " 条 · 占用 " + bytesText;
+    }
+
+    // 详情缓存 / 请求以复合 key 区分来源：归档 "session:<sessionId>"、回收站 "trash:<trashedId>"。
+    // 两个列表可能出现同一个 id，只用裸 id 会互相命中对方的缓存，也会把请求发到错误的字段。
+    function archiveDetailKey(sessionId) {
+      return "session:" + sessionId;
+    }
+
+    function trashDetailKey(trashedId) {
+      return "trash:" + trashedId;
+    }
+
+    // 复合 key → detail 端点请求体：归档 {sessionId}、回收站 {trashedId}（后端两者互斥）。
+    function detailRequestForKey(key) {
+      const text = typeof key === "string" ? key : "";
+      if (text.indexOf("trash:") === 0) return { trashedId: text.slice("trash:".length) };
+      if (text.indexOf("session:") === 0) return { sessionId: text.slice("session:".length) };
+      return { sessionId: text };
+    }
+
+    // trash/restore 半成功契约：value.archiveError 为 null 或 {code, message}。
+    // 返回非 null 的错误表示文件已回原位但归档态没恢复，调用方须如实说明现状。
+    function trashRestoreArchiveError(value) {
+      if (value === null || typeof value !== "object") return null;
+      return value.archiveError ? value.archiveError : null;
+    }
+
+    // 回收站还原的完全成功文案：只有删除前确实是归档态（或旧后端没回 wasArchived）
+    // 才说「回到归档状态」；明确回报 wasArchived === false 时只报「已回到原位置」。
+    function trashRestoreSuccessText(entry, value) {
+      const restoredToArchive = !(value !== null && typeof value === "object" && value.wasArchived === false);
+      return restoredToArchive
+        ? "已从回收站还原「" + titleOf(entry) + "」，会话回到归档状态（可在归档页恢复）"
+        : "已从回收站还原「" + titleOf(entry) + "」，会话已回到原位置";
+    }
+
+    // 把后端 409 带回的 activity 明细压成一句人能读的话（如 "turn"、"turn、tool"）。
     // 为什么按 kind 取：宿主的 waterfall 条目形状可能变，但「在跑什么」这件事
-    // 一定体现在 kind 上；取不到 kind 就退到 JSON 摘要，再不行返回「未知活动」——
-    // 宁可显示粗略，也不能在这里抛异常导致确认面板无法渲染。
+    // 一定体现在 kind 上；取不到 kind 就退到 JSON 摘要，再不行说「未知活动」——
+    // 宁可显示得粗，也不能在这里抛异常把确认面板整个打坏。
     function activityText(activity) {
       const list = Array.isArray(activity) ? activity : [];
       const labels = [];
@@ -317,7 +432,7 @@ window.__ModuleLoader__.load({
           credentials: "same-origin",
         });
       } catch (error) {
-        // 网络层失败与业务失败分开报：前者表示"后端未加载"，后者表示"操作被拒"，用户应采取的措施不同
+        // 网络层失败与业务失败分开报：前者是"后端没挂上"，后者是"操作被拒"，用户该找的对象不同
         throw new Error("连不上后端（" + describeError(error) + "），请确认 dsh-archive-manager 宿主半已加载");
       }
       let body = null;
@@ -398,6 +513,18 @@ window.__ModuleLoader__.load({
       const panel = props.panel === true;
       const children = [el("div", { className: "dam-confirmText", key: "text" }, props.text)];
 
+      // 键盘：Escape 取消（root 上统一监听，输入框/按钮里按下的 Escape 会冒泡到这里）。
+      // 只要确认条内按下 Escape 就先 preventDefault + stopPropagation 吞掉事件，避免冒泡到外层
+      // 触发宿主/全局的 Escape 行为；写操作在途（cancelDisabled）时与取消按钮同一道闸：
+      // 吞掉 Escape 但不调用 onCancel，避免中断在途请求的可见上下文。
+      const onKeyDown = (event) => {
+        if (event === null || event === undefined || event.key !== "Escape") return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        if (props.cancelDisabled === true) return;
+        props.onCancel();
+      };
+
       if (props.checkbox) {
         const box = props.checkbox;
         children.push(el("label", { className: "dam-check", key: "check" },
@@ -414,8 +541,12 @@ window.__ModuleLoader__.load({
       }
 
       const buttons = [];
-      if (props.word) {
-        const word = props.word;
+      const wordProps = props.word ?? null;
+      // 打开时把焦点移入确认条：有可用的确认词输入框就聚焦它，否则落在「取消」按钮上
+      // （危险操作默认焦点在取消，避免回车误确认）；同一时刻只给一个控件 autoFocus。
+      const wordAutoFocus = wordProps !== null && !wordProps.disabled;
+      if (wordProps !== null) {
+        const word = wordProps;
         buttons.push(el("input", {
           className: "dam-inp",
           type: "text",
@@ -425,6 +556,7 @@ window.__ModuleLoader__.load({
           // 显式 aria-label：placeholder 会在输入后消失，读屏器不该因此失去标签
           "aria-label": word.label ?? word.placeholder,
           disabled: word.disabled,
+          autoFocus: wordAutoFocus,
           onChange: (event) => word.onChange(event.target.value),
         }));
       }
@@ -444,22 +576,110 @@ window.__ModuleLoader__.load({
         type: "button",
         key: "cancel",
         disabled: props.cancelDisabled === true,
+        autoFocus: !wordAutoFocus,
         onClick: props.onCancel,
       }, "取消"));
 
       if (panel) {
         children.push(el("div", { className: "dam-confirmRow", key: "acts" }, buttons));
-        return el("div", { className: "dam-confirmPanel" }, children);
+        return el("div", { className: "dam-confirmPanel", onKeyDown: onKeyDown }, children);
       }
       children.push(el("div", { className: "dam-confirmActions", key: "acts" }, buttons));
-      return el("div", { className: "dam-confirm" + (dangerous ? " dam-confirmDanger" : "") }, children);
+      return el("div", { className: "dam-confirm" + (dangerous ? " dam-confirmDanger" : ""), onKeyDown: onKeyDown }, children);
+    }
+    //#endregion
+
+    //#region 详情缓存 / 在途请求 controller（纯工厂：不依赖 React，直接可测）
+    // 把「按详情 key 缓存成功详情 + 序号作废旧在途响应 + 软错误不缓存 + 重试先删缓存」
+    // 从 ArchiveManagerPage 里抽出来。页面只负责把状态输出接回 setDetailState、
+    // 请求接到 callApi("detail", ...)、存活判断接到 aliveRef.current。
+    // key 由页面决定（归档 "session:<id>" / 回收站 "trash:<id>"）：controller 只按 key
+    // 存取，两个列表出现相同 id 时也不会互相命中缓存。
+    //   · 每次 open（含缓存命中）无条件推进序号：作废此前在途响应；
+    //   · close（收起）也推进序号；
+    //   · 只有 detailSoftError(value) === null 的响应才写缓存；软错误仍展示但不缓存；
+    //   · retry 先删缓存再强制重新请求（硬/软错误重试都走它）；
+    //   · isAlive() 为 false 后不再回调 onChange、也不写缓存。
+    /**
+     * @param {{
+     *   fetchDetail: (key: string) => Promise<any>,
+     *   isAlive?: () => boolean,
+     *   onChange?: (state: { id: string, loading: boolean, value: any, error: string | null }) => void,
+     * }} options
+     */
+    function createDetailController(options) {
+      const config = options !== null && typeof options === "object" ? options : {};
+      const fetchDetail = config.fetchDetail;
+      if (typeof fetchDetail !== "function") {
+        throw new TypeError("createDetailController 需要 fetchDetail 函数");
+      }
+      const isAlive = typeof config.isAlive === "function" ? config.isAlive : () => true;
+      const onChange = typeof config.onChange === "function" ? config.onChange : () => {};
+      const cache = Object.create(null);
+      let seq = 0;
+
+      function emit(state) {
+        if (!isAlive()) return;
+        onChange(state);
+      }
+
+      function open(key) {
+        // 序号在最前面无条件递增：缓存命中也要作废此前在途的请求，
+        // 否则旧请求后回来会覆盖这次展开，把界面卡在「正在读取」或旧内容上。
+        const current = ++seq;
+        if (!isAlive()) return undefined;
+        const cached = cache[key];
+        if (cached !== undefined) {
+          const state = { id: key, loading: false, value: cached, error: null };
+          emit(state);
+          return state;
+        }
+        const loadingState = { id: key, loading: true, value: null, error: null };
+        emit(loadingState);
+        let request;
+        try {
+          request = Promise.resolve(fetchDetail(key));
+        } catch (error) {
+          request = Promise.reject(error);
+        }
+        request.then(
+          (value) => {
+            if (!isAlive() || current !== seq) return;
+            // 只有不含软错误的响应才进缓存：解压多帧 zstd 很贵，同一行成功结果只解一次；
+            // 软错误是读盘/解压的一时失败，缓存下来会让「重试」永远拿到同一份失败结果。
+            if (detailSoftError(value) === null) cache[key] = value;
+            emit({ id: key, loading: false, value: value, error: null });
+          },
+          (error) => {
+            if (!isAlive() || current !== seq) return;
+            emit({ id: key, loading: false, value: null, error: describeError(error) });
+          },
+        );
+        return loadingState;
+      }
+
+      // 详情重试：先删缓存项再重新打开，确保拿到的是重新请求的结果而不是旧缓存
+      function retry(key) {
+        delete cache[key];
+        return open(key);
+      }
+
+      function close() {
+        seq += 1; // 收起时作废在途请求：回来时不得用旧结果覆盖新展开
+      }
+
+      function hasCached(key) {
+        return cache[key] !== undefined;
+      }
+
+      return { open: open, retry: retry, close: close, hasCached: hasCached };
     }
     //#endregion
 
     //#region 数据加载 hook
-    // 三个列表（归档 / 回收站 / 统计）共用这一套「序号挡旧响应 + 卸载防线 +
-    // loading/error + 手动刷新」逻辑，使「旧响应不得覆盖新结果」「卸载后不
-    // setState」这两条只在**这里**保证。
+    // 三个列表（归档 / 回收站 / 统计）原本各写一遍「序号挡旧响应 + 卸载防线 +
+    // loading/error + 手动刷新」，约 90 行几乎逐字重复。收成一处之后，
+    // 「旧响应不得覆盖新结果」「卸载后不 setState」这两条只在**这里**需要保证。
     /**
      * 拉一次 POST 端点，返回 { value, loading, error, reload }。
      *
@@ -480,6 +700,8 @@ window.__ModuleLoader__.load({
       const [state, setState] = useState({ value: null, loading: initialLoading, error: null });
       const [tick, setTick] = useState(0);
       const seqRef = useRef(0);
+      // reloadQuiet 标记：本次 effect 不发 loading:true（后台自动刷新不闪「刷新中…」）
+      const silentRef = useRef(false);
       // body 每帧重建，但只按 deps 重新请求：用 ref 取最新值，避免把 body 塞进依赖
       const bodyRef = useRef(body);
       bodyRef.current = body;
@@ -488,16 +710,25 @@ window.__ModuleLoader__.load({
       const errorRef = useRef(onError);
       errorRef.current = onError;
       const reload = useCallback(() => setTick((n) => n + 1), []);
+      const reloadQuiet = useCallback(() => {
+        silentRef.current = true;
+        setTick((n) => n + 1);
+      }, []);
 
       useEffect(() => {
-        if (!enabled) return undefined;
+        if (!enabled) {
+          silentRef.current = false;
+          return undefined;
+        }
         // 在 effect 体里快照回调：它捕获的是「触发本次请求的那次渲染」的变量
         // （比如当时的 query），而不是响应回来时的最新值 —— 后者已经被下一次
         // 请求的序号作废，用它记账会把「列表对应哪个查询」记错。
         const onOk = successRef.current;
         const onFail = errorRef.current;
+        const silent = silentRef.current;
+        silentRef.current = false;
         const seq = ++seqRef.current;
-        setState((prev) => ({ value: prev.value, loading: true, error: null }));
+        if (!silent) setState((prev) => ({ value: prev.value, loading: true, error: null }));
         callApi(endpoint, bodyRef.current)
           .then((value) => {
             if (!aliveRef.current || seq !== seqRef.current) return;
@@ -514,7 +745,106 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps -- deps 由调用方声明（query / tab 等），body 走 ref
       }, [enabled, tick].concat(deps));
 
-      return { value: state.value, loading: state.loading, error: state.error, reload };
+      return { value: state.value, loading: state.loading, error: state.error, reload, reloadQuiet };
+    }
+    //#endregion
+
+    //#region 宿主工作区快照订阅（归档页自动刷新用）
+    //
+    // 宿主官方客户端把工作区状态暴露成带 getSnapshot/subscribe 的 store：
+    // ctx.get("workspaces").list（ui-workspace 的 hooks 也直接用这个 store）。
+    // 用户从侧栏归档/取消归档一个会话后 archivedSessionIds 变化，订阅能立刻
+    // 把归档管理面板刷新出来，不必切走再切回。取不到这个服务（无 workspace UI
+    // 的 profile 或宿主改内部结构）时不影响页面，仍由定时 + 聚焦兜底刷新。
+    const runtime = { ctx: null, workspacesSource: null };
+
+    /**
+     * 从插件客户端 ctx 解析工作区列表 store；取不到返回 null。
+     * @param {any} ctx
+     * @returns {{ getSnapshot: () => any, subscribe: (listener: () => void) => (() => void) | void } | null}
+     */
+    function resolveWorkspacesSource(ctx) {
+      const candidates = [];
+      const getService = (name) => {
+        try {
+          if (ctx !== null && typeof ctx === "object" && typeof ctx.get === "function") {
+            const service = ctx.get(name);
+            if (service !== null && service !== undefined) return service;
+          }
+        } catch { /* 试属性兜底 */ }
+        try {
+          if (ctx !== null && typeof ctx === "object" && ctx[name] !== undefined) return ctx[name];
+        } catch { /* ignore */ }
+        return null;
+      };
+      const workspaces = getService("workspaces");
+      if (workspaces !== null && workspaces.list !== undefined) candidates.push(workspaces.list);
+      const ui = getService("uiWorkspace");
+      if (ui !== null && ui.workspaces !== null && ui.workspaces !== undefined && ui.workspaces.list !== undefined) {
+        candidates.push(ui.workspaces.list);
+      }
+      for (const source of candidates) {
+        if (source !== null && source !== undefined
+          && typeof source.getSnapshot === "function"
+          && typeof source.subscribe === "function") {
+          return source;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * 工作区快照签名：只取会改变归档列表内容的字段（归档集合 + 工作区
+     * 归属/标题/目录/槽位），用于「事件来了但内容没变」时抑制无谓刷新。
+     * @param {any} snapshot
+     * @returns {string}
+     */
+    function workspaceSnapshotSignature(snapshot) {
+      if (snapshot === null || typeof snapshot !== "object") return "";
+      const archived = Array.isArray(snapshot.archivedSessionIds) ? snapshot.archivedSessionIds.join(",") : "";
+      const items = Array.isArray(snapshot.items)
+        ? snapshot.items.map((item) => {
+            if (item === null || typeof item !== "object") return "";
+            const id = item.workspaceId !== undefined ? item.workspaceId : (item.id !== undefined ? item.id : "");
+            const title = typeof item.title === "string" ? item.title : "";
+            const path = typeof item.path === "string" ? item.path : (typeof item.cwd === "string" ? item.cwd : "");
+            const sessions = Array.isArray(item.sessionIds) ? item.sessionIds.join(",") : "";
+            return id + "|" + title + "|" + path + "|" + sessions;
+          }).join(";")
+        : "";
+      return archived + "||" + items;
+    }
+
+    /**
+     * 页面是否处于不可见状态（后台标签页/最小化）。测试环境没有 document 时视为可见。
+     * @returns {boolean}
+     */
+    function documentHidden() {
+      return typeof document !== "undefined" && document !== null && document.hidden === true;
+    }
+
+    // ---- 确认条焦点捕获 / 还原 ----
+    // 打开确认条前记下触发元素（document.activeElement），关闭后把焦点还回去。
+    // 测试/非浏览器环境可能没有 document，DOM 也可能已卸载：一律静默跳过，不能影响确认流程。
+    function captureActiveElement() {
+      try {
+        if (typeof document === "undefined" || document === null) return null;
+        const active = document.activeElement;
+        return active === undefined ? null : active;
+      } catch {
+        return null;
+      }
+    }
+
+    function restoreFocusTo(element) {
+      if (element === null || element === undefined) return;
+      try {
+        if (typeof element.focus !== "function") return;
+        if (element.isConnected === false) return;
+        element.focus();
+      } catch {
+        // DOM 缺失 / 元素已卸载：静默跳过
+      }
     }
     //#endregion
 
@@ -586,10 +916,10 @@ window.__ModuleLoader__.load({
       }, []);
 
       // ---- 归档列表 ----
-      // 「当前列表实际对应哪个查询词」是批量确认面板唯一的就绪判据：搜索有防抖、
-      // 请求有往返，这段时间里 archiveTotal 仍是上一次查询的范围，而确认面板
-      // 会按当前 query 处理 —— 两者不一致时，用户看到的数量与实际范围可能不同。
-      // 因此必须先校验列表已同步。
+      // 「当前列表实际对应哪个查询词」是批量确认面板的唯一就绪判据：搜索有防抖、
+      // 请求还有往返，这段时间里 archiveTotal 说的还是上一次查询的范围，而确认
+      // 面板会按当前 query 去删 —— 两者不一致时用户看到「51 条」实际删的可能是
+      // 别的范围。宁可拦一下，也不许说的和做的不同。
       const [archiveQueryApplied, setArchiveQueryApplied] = useState(null);
       const [searchInput, setSearchInput] = useState(""); // 输入框即时值
       const [query, setQuery] = useState(""); // 防抖后真正发给后端的查询词
@@ -657,6 +987,10 @@ window.__ModuleLoader__.load({
         : 0;
       const trashLoading = trash.loading;
       const trashError = trash.error;
+      // 回收站搜索（纯前端过滤已加载的条目，不发请求）：输入即时生效，空白 = 不过滤
+      const [trashSearchInput, setTrashSearchInput] = useState("");
+      const trashSearchQuery = trashSearchInput.trim();
+      const visibleTrashEntries = filterTrashEntries(trashEntries, trashSearchQuery);
 
       // ---- 统计（失败不拖垮页面：仅顶部显示"统计不可用"） ----
       const [statsFailed, setStatsFailed] = useState(false);
@@ -670,39 +1004,57 @@ window.__ModuleLoader__.load({
         onError: () => setStatsFailed(true),
       });
 
-      // ---- 详情（行内展开） ----
-      const [expandedId, setExpandedId] = useState(null);
-      const [detailState, setDetailState] = useState(null); // { id, loading, value, error }
-      const detailCacheRef = useRef(Object.create(null));
-      const detailSeqRef = useRef(0);
+      // 后台自动刷新专用：静默重拉三个端点（不置 loading），避免每 5 秒把
+      // 工具栏「刷新」按钮闪成「刷新中…」；手动刷新与写操作后的 reloadAll
+      // 仍走普通 reload，保留可见的刷新中反馈。
+      const archiveReloadQuiet = archive.reloadQuiet;
+      const trashReloadQuiet = trash.reloadQuiet;
+      const statsReloadQuiet = stats.reloadQuiet;
+      const refreshAllQuiet = useCallback(() => {
+        archiveReloadQuiet();
+        trashReloadQuiet();
+        statsReloadQuiet();
+      }, [archiveReloadQuiet, trashReloadQuiet, statsReloadQuiet]);
 
-      const openDetail = useCallback((sessionId) => {
-        const cached = detailCacheRef.current[sessionId];
-        if (cached !== undefined) {
-          setDetailState({ id: sessionId, loading: false, value: cached, error: null });
-          return;
-        }
-        const seq = ++detailSeqRef.current;
-        setDetailState({ id: sessionId, loading: true, value: null, error: null });
-        callApi("detail", { sessionId: sessionId })
-          .then((value) => {
-            if (!aliveRef.current || seq !== detailSeqRef.current) return;
-            detailCacheRef.current[sessionId] = value; // 解压多帧 zstd 很贵：同一行只解一次
-            setDetailState({ id: sessionId, loading: false, value: value, error: null });
-          })
-          .catch((error) => {
-            if (!aliveRef.current || seq !== detailSeqRef.current) return;
-            setDetailState({ id: sessionId, loading: false, value: null, error: describeError(error) });
-          });
+      // ---- 详情（行内展开） ----
+      // 缓存 / 在途序号 / 软错误不缓存 / 重试逻辑收在 createDetailController（文件内
+      // 纯工厂，不依赖 React，可直接单测）；这里只把状态输出接回 setDetailState。
+      // 详情 key 是复合 key：归档 "session:<sessionId>"、回收站 "trash:<trashedId>"。
+      // 两个列表可能出现同一个 id，只用裸 id 会互相命中对方的缓存、请求也会发错字段。
+      const [expandedId, setExpandedId] = useState(null); // 归档行展开的 sessionId
+      const [expandedTrashId, setExpandedTrashId] = useState(null); // 回收站行展开的 trashedId（与归档分开）
+      const [detailState, setDetailState] = useState(null); // { id: 复合 key, loading, value, error }
+      const detailControllerRef = useRef(null);
+      if (detailControllerRef.current === null) {
+        detailControllerRef.current = createDetailController({
+          fetchDetail: (key) => callApi("detail", detailRequestForKey(key)),
+          isAlive: () => aliveRef.current,
+          onChange: (state) => setDetailState(state),
+        });
+      }
+
+      const openDetail = useCallback((key) => {
+        detailControllerRef.current.open(key);
       }, []);
 
+      // 详情重试：先删缓存项再重新打开，确保拿到的是重新请求的结果而不是旧缓存
+      const retryDetail = useCallback((key) => {
+        detailControllerRef.current.retry(key);
+      }, []);
+
+      // 当前可见 tab 展开的那一行对应的复合 key：切 tab 后只认当前列表，另一个列表的
+      // 展开态不参与请求（key 变 null 时 effect 调 close 作废在途响应）。
+      const detailOpenKey = tab === "archive"
+        ? (expandedId === null ? null : archiveDetailKey(expandedId))
+        : (expandedTrashId === null ? null : trashDetailKey(expandedTrashId));
+
       useEffect(() => {
-        if (expandedId === null) {
-          detailSeqRef.current += 1; // 收起时作废在途请求：回来时不得用旧结果覆盖新展开
+        if (detailOpenKey === null) {
+          detailControllerRef.current.close(); // 收起/切 tab 时作废在途请求：回来时不得用旧结果覆盖新展开
           return;
         }
-        openDetail(expandedId);
-      }, [expandedId, openDetail]);
+        openDetail(detailOpenKey);
+      }, [detailOpenKey, openDetail]);
 
       // ---- 二次确认 / 进行中 ----
       // confirm: { kind: "restore"|"trash"|"trashAll"|"trashRestore"|"purge"|"empty"|"orphans"|"orphansAll", id?, stopActivity?, query? }
@@ -710,18 +1062,39 @@ window.__ModuleLoader__.load({
       const [busyKey, setBusyKey] = useState(null); // 形如 "restore:<id>"；非 null 时全局锁按钮防连点
       const [emptyWord, setEmptyWord] = useState(""); // 清空回收站的确认词输入
       const [trashAllWord, setTrashAllWord] = useState(""); // 全部移入回收站的确认词输入
-      // 确认面板内的就地错误（409 session-active / 批量跳过或失败 / 清理孤儿记录失败都用它）：
+      // 确认面板内的就地错误（409 session-active / 批量残项 / 清孤儿失败都用它）：
       // 这类「现在不行，改个选项再试」的拒因必须留在面板里，
       // 走 toast 一闪而过等于没提示 —— 用户回头看到的还是一个点不动的按钮。
       const [confirmError, setConfirmError] = useState(null);
       const isBusy = busyKey !== null;
+      // 打开确认条时的触发元素：beginConfirm 记录，关闭（confirm 回到 null）后还原焦点
+      const confirmTriggerRef = useRef(null);
 
-      // 换 tab 时收起确认条：避免在另一个列表上看到"确认永久删除"这种错位状态
+      // 换 tab 时收起确认条：避免在另一个列表上看到「永久删除」确认这种错位状态。
+      // 同时收起两个列表的详情展开态：切走后行已不可见，展开态/在途详情响应不应跨 tab 存活。
       useEffect(() => {
         setConfirm(null);
         setEmptyWord("");
         setTrashAllWord("");
+        setExpandedId(null);
+        setExpandedTrashId(null);
       }, [tab]);
+
+      // 打开确认的统一入口：记下当前焦点所在的触发元素（无 document / 读不到时为 null），
+      // 所有行内与工具栏确认入口都收敛到这里，关闭后由下面的 effect 还回去。
+      const beginConfirm = useCallback((next) => {
+        confirmTriggerRef.current = captureActiveElement();
+        setConfirm(next);
+      }, []);
+
+      // 确认面板关闭（finishOk / 取消 / 切 tab / 成功失败分支里所有 setConfirm(null)）后，
+      // 把焦点还给仍连接的触发元素；元素已卸载（如切 tab 或行被刷新掉）时静默跳过。
+      useEffect(() => {
+        if (confirm !== null) return;
+        const trigger = confirmTriggerRef.current;
+        confirmTriggerRef.current = null;
+        restoreFocusTo(trigger);
+      }, [confirm]);
 
       // 换一条确认目标（或收起面板）时清掉上一条错误，避免错误串到别的条目上。
       // 只跟着 kind+id 走而不是 confirm 对象：勾选「先停止」会换一个新对象，
@@ -746,12 +1119,100 @@ window.__ModuleLoader__.load({
         reloadAll();
       }, [reloadAll, showToast]);
 
+      // ---- 外部归档变化自动刷新 ----
+      //
+      // 两个触发源：
+      //   1. 宿主 workspaces store 订阅：用户在侧栏归档/取消归档会话后
+      //      archivedSessionIds 变化，立即刷新（取不到该 store 时自动退化）。
+      //   2. 兜底：页面打开期间每 AUTO_REFRESH_MS 轮询一次；窗口重新可见/聚焦
+      //      时也补刷一次（覆盖后台改盘/订阅遗漏）。
+      // 暂停时机：确认面板打开（confirm !== null）或写操作在途（isBusy）时不刷
+      // —— trashAll / empty 面板的条数、字节数与范围来自当前列表，后台刷新
+      // 会让用户正在输入确认词时数字变化；页面不可见（hidden）时也不刷。
+      // 条件解除后 hostTick 尚未处理会立即补刷一次。
+      const [hostTick, setHostTick] = useState(0);
+      const lastHostTickRef = useRef(0);
+      // 写操作期间 confirm 通常非空（操作从确认条发起，成功后关闭、失败后保留），
+      // 这里的 isBusy 是防御性冗余：万一将来有不在确认条内的写操作，也能暂停自动刷新。
+      const refreshBlocked = confirm !== null || isBusy;
+
+      useEffect(() => {
+        // apply 时服务可能还没就绪（bundle 顺序不定）：组件挂载时再解析一次
+        if (runtime.workspacesSource === null && runtime.ctx !== null) {
+          runtime.workspacesSource = resolveWorkspacesSource(runtime.ctx);
+        }
+        const source = runtime.workspacesSource;
+        if (source === null || source === undefined) return undefined;
+        let previous;
+        try {
+          previous = workspaceSnapshotSignature(source.getSnapshot());
+        } catch {
+          previous = "";
+        }
+        let unsubscribe;
+        try {
+          unsubscribe = source.subscribe(() => {
+            let next;
+            try {
+              next = workspaceSnapshotSignature(source.getSnapshot());
+            } catch {
+              return;
+            }
+            if (next === previous) return;
+            previous = next;
+            if (aliveRef.current) setHostTick((n) => n + 1);
+          });
+        } catch {
+          return undefined;
+        }
+        return () => {
+          if (typeof unsubscribe === "function") {
+            try {
+              unsubscribe();
+            } catch {
+              // 宿主注销异常不影响组件卸载
+            }
+          }
+        };
+      }, []);
+
+      useEffect(() => {
+        if (hostTick === 0 || hostTick === lastHostTickRef.current) return;
+        if (refreshBlocked || documentHidden()) return;
+        lastHostTickRef.current = hostTick;
+        refreshAllQuiet();
+      }, [hostTick, refreshBlocked, refreshAllQuiet]);
+
+      useEffect(() => {
+        const timer = setInterval(() => {
+          if (!aliveRef.current) return;
+          if (refreshBlocked || documentHidden()) return;
+          setHostTick((n) => n + 1);
+        }, AUTO_REFRESH_MS);
+        return () => clearInterval(timer);
+      }, [refreshBlocked]);
+
+      useEffect(() => {
+        if (typeof document === "undefined" || document === null) return undefined;
+        const wake = () => {
+          if (documentHidden() || refreshBlocked) return;
+          setHostTick((n) => n + 1);
+        };
+        document.addEventListener("visibilitychange", wake);
+        const win = typeof window !== "undefined" ? window : null;
+        if (win !== null && typeof win.addEventListener === "function") win.addEventListener("focus", wake);
+        return () => {
+          document.removeEventListener("visibilitychange", wake);
+          if (win !== null && typeof win.removeEventListener === "function") win.removeEventListener("focus", wake);
+        };
+      }, [refreshBlocked]);
+
       /**
        * 独占执行一次破坏性操作：全局只允许一个在途操作，结束后解锁。
        *
-       * 七个操作（恢复 / 移入回收站 / 还原 / 永久删除 / 清空 / 全部移入 / 清理孤儿记录）共用
-       * 这一函数，保证「全局同时只允许一个在途操作」以及「解锁只在仍挂载时执行」
-       * 只写一次。
+       * 七个操作（恢复 / 移入回收站 / 还原 / 永久删除 / 清空 / 全部移入 / 清理孤儿记录）原本
+       * 各写一遍「isBusy 守卫 + setBusyKey + 三段 .then 里夹一次解锁」，约 60 行
+       * 逐字重复。收在这里之后，「解锁只在仍挂载时执行」这条只写一次。
        * @param {string} key 形如 "restore:<id>"；非 null 期间所有按钮禁用
        * @param {() => Promise<unknown>} task
        * @returns {Promise<void>}
@@ -766,18 +1227,20 @@ window.__ModuleLoader__.load({
         }
       }, [busyKey]);
 
+      // 单条操作失败一律写回确认条的就地错误（confirmError）：面板保持打开，
+      // 用户能直接看到原因并重试或取消，不像 toast 一闪而过。
       const restoreArchived = useCallback((item) => runExclusive("restore:" + item.sessionId, async () => {
         try {
           await callApi("restore", { sessionId: item.sessionId });
         } catch (error) {
           if (!aliveRef.current) return;
-          showToast("error", "恢复失败：" + describeError(error));
+          setConfirmError("恢复失败：" + describeError(error));
           return;
         }
         if (!aliveRef.current) return;
         if (expandedId === item.sessionId) setExpandedId(null); // 会话已离开归档集合，详情一并收起
         finishOk("已恢复「" + titleOf(item) + "」，会话已回到原工作区");
-      }), [expandedId, finishOk, runExclusive, showToast]);
+      }), [expandedId, finishOk, runExclusive]);
 
       const moveToTrash = useCallback((item, stopActivity) => runExclusive("trash:" + item.sessionId, async () => {
         setConfirmError(null);
@@ -785,51 +1248,83 @@ window.__ModuleLoader__.load({
           await callApi("trash", { sessionId: item.sessionId, stopActivity: stopActivity === true });
         } catch (error) {
           if (!aliveRef.current) return;
-          // 409 session-active：会话仍在运行。这不是最终失败，勾选「先停止」后即可
-          // 继续，因此确认面板保持打开并就地说明，让用户可以重试。若走 finishOk
-          // 那种「关面板 + toast」，用户会误以为操作已失败。
+          // 409 session-active：会话还在跑。这不是失败到底，而是「勾个框就能继续」，
+          // 所以确认面板保持打开、就地说明，并保留用户能不能自己再点一次的选择。
+          // 走 finishOk 那种「关面板 + toast」会让人以为操作已经废了。
           if (error && error.code === "session-active") {
             setConfirmError("该会话有正在进行的活动：" + activityText(error.activity) + "。勾选「先停止…」后重试。");
             return;
           }
-          showToast("error", "移入回收站失败：" + describeError(error));
+          setConfirmError("移入回收站失败：" + describeError(error));
           return;
         }
         if (!aliveRef.current) return;
         if (expandedId === item.sessionId) setExpandedId(null);
-        // 软删不摘归档集合（摘了会把会话放回工作区列表）：归档行会
-        // 留在列表里变成「日志缺失」，等回收站永久删除后再「清理记录」收尾。
-        // 这里把预期一次说清，避免用户误以为没有删掉。
-        finishOk("已移入回收站：「" + titleOf(item) + "」。负载可在回收站还原或永久删除；" +
-          "列表里会先留一条「日志缺失」记录，永久删除后再点「清理记录」摘掉");
-      }), [expandedId, finishOk, runExclusive, showToast]);
+        // 软删后该行会从归档列表消失、只在回收站 tab 里管理（归档集合里的 id
+        // 继续保留供还原，永久删除时由后端自动摘掉归档记录与工作区槽位）。
+        // 这里把去哪儿找说清，免得用户以为没删掉。
+        finishOk("已移入回收站：「" + titleOf(item) + "」。已从归档列表移走，可在回收站还原或永久删除；" +
+          "永久删除后会一并摘掉归档记录与工作区槽位");
+      }), [expandedId, finishOk, runExclusive]);
 
       const restoreFromTrash = useCallback((entry) => runExclusive("trashRestore:" + entry.trashedId, async () => {
+        let value;
         try {
-          await callApi("trash/restore", { trashedId: entry.trashedId });
+          value = await callApi("trash/restore", { trashedId: entry.trashedId });
         } catch (error) {
           if (!aliveRef.current) return;
-          showToast("error", "还原失败：" + describeError(error));
+          setConfirmError("还原失败：" + describeError(error));
           return;
         }
         if (!aliveRef.current) return;
-        finishOk("已从回收站还原「" + titleOf(entry) + "」，会话回到归档状态（可在归档页恢复）");
-      }), [finishOk, runExclusive, showToast]);
+        if (expandedTrashId === entry.trashedId) setExpandedTrashId(null); // 条目离开回收站，详情一并收起
+        // 半成功契约：文件已经搬回原位置，但重新归档失败（archiveError 非 null）。
+        // 不能报「还原失败」（文件确实回来了），也不能假装完全成功：关面板、刷新真值，
+        // 并用 toast 说清现状与下一步（到 DSH 侧栏重新归档）。
+        const archiveError = trashRestoreArchiveError(value);
+        if (archiveError !== null) {
+          setConfirm(null);
+          setConfirmError(null);
+          reloadAll();
+          showToast("error", "已从回收站还原「" + titleOf(entry) + "」，但没能恢复归档状态（" +
+            describeError(archiveError) + "）。会话文件已回到原位置，可在 DSH 侧栏重新归档");
+          return;
+        }
+        finishOk(trashRestoreSuccessText(entry, value));
+      }), [expandedTrashId, finishOk, reloadAll, runExclusive, showToast]);
 
-      // 永久删除：toast 必须报后端返回的**实际**释放字节数，不自己按列表里的 bytes 猜
+      // 永久删除：toast 必须报后端返回的**实际**释放字节数，不自己按列表里的 bytes 猜。
+      // 后端删掉负载后会同步摘归档记录与工作区槽位；registry 不可用而没摘掉时，
+      // recordCleanup.error 非 null，这里要如实说清并指路「清理孤儿记录」收尾。
       const purgeOne = useCallback((entry) => runExclusive("purge:" + entry.trashedId, async () => {
         let value;
         try {
           value = await callApi("trash/purge", { trashedId: entry.trashedId });
         } catch (error) {
           if (!aliveRef.current) return;
-          showToast("error", "永久删除失败：" + describeError(error));
+          setConfirmError("永久删除失败：" + describeError(error));
           return;
         }
         if (!aliveRef.current) return;
+        if (expandedTrashId === entry.trashedId) setExpandedTrashId(null); // 条目已永久删除，详情一并收起
+        const data = value !== null && typeof value === "object" ? value : {};
+        const cleanup = data.recordCleanup !== null && typeof data.recordCleanup === "object" ? data.recordCleanup : null;
+        const cleanupError = cleanup !== null && cleanup.error !== null && typeof cleanup.error === "object"
+          ? cleanup.error
+          : null;
+        if (cleanupError !== null) {
+          reloadAll();
+          showToast("error", "已永久删除「" + titleOf(entry) + "」，" + releasedText(data.bytes) +
+            "；但对应的归档记录与工作区槽位没能一并摘除（" + describeError(cleanupError) +
+            "）。请到归档页点「清理孤儿记录」收尾");
+          return;
+        }
+        const alsoCleaned = cleanup !== null && (cleanup.archiveRemoved === true
+          || (Array.isArray(cleanup.slotsDetached) && cleanup.slotsDetached.length > 0));
         // 只印后端真值：拿不到数字就说"未回报"，绝不按列表里的 bytes 编一个数出来
-        finishOk("已永久删除「" + titleOf(entry) + "」，" + releasedText(value && value.bytes));
-      }), [finishOk, runExclusive, showToast]);
+        finishOk("已永久删除「" + titleOf(entry) + "」，" + releasedText(data.bytes) +
+          (alsoCleaned ? "；对应的归档记录与工作区槽位已一并摘除" : ""));
+      }), [expandedTrashId, finishOk, reloadAll, runExclusive, showToast]);
 
       const emptyTrash = useCallback(() => runExclusive("empty", async () => {
         let value;
@@ -837,36 +1332,65 @@ window.__ModuleLoader__.load({
           value = await callApi("trash/empty", { confirm: true });
         } catch (error) {
           if (!aliveRef.current) return;
-          showToast("error", "清空回收站失败：" + describeError(error));
+          setConfirmError("清空回收站失败：" + describeError(error));
           return;
         }
         if (!aliveRef.current) return;
         const deleted = countText(value && value.deleted, "全部");
-        // 后端逐条删、任一条失败不中断，最后回 failed:[{trashedId,message}]。
-        // 有失败时**不能**报"已清空"：回收站里仍有条目。
+        // 后端逐条删、任一条失败不中断，最后回 failed:[{trashedId, code, message}]
+        // （非 PluginError 的 code 为 "internal"，原始错误在宿主日志里）。
+        // 有失败时**不能**报"已清空"：那是在撒谎，回收站里还留着东西。
         const failed = Array.isArray(value && value.failed) ? value.failed : [];
+        // 每条负载删掉后后端会同步摘归档记录与工作区槽位；摘不掉的归
+        // recordCleanupFailed（负载已删，记录留成可清理的孤儿）。
+        const cleanups = Array.isArray(value && value.recordCleanups) ? value.recordCleanups : [];
+        const cleanupFailed = Array.isArray(value && value.recordCleanupFailed) ? value.recordCleanupFailed : [];
+        const recordsCleaned = cleanups.filter((entry) => entry !== null && typeof entry === "object"
+          && entry.archiveRemoved === true).length;
         if (failed.length > 0) {
           setConfirm(null);
           setEmptyWord("");
+          setExpandedTrashId(null); // 回收站内容已变化，展开的详情一并收起
           reloadAll(); // 部分成功已改变了回收站内容，两个列表都要重读真值
           showToast("error",
             "清空回收站部分失败：已删除 " + deleted + " 个会话（" + releasedText(value && value.bytes) +
             "），还有 " + failed.length + " 个没删掉。第一条原因：" +
-            describeError(failed[0] && failed[0].message));
+            describeError(failed[0] && failed[0].message) +
+            (cleanupFailed.length > 0
+              ? "。另有 " + cleanupFailed.length + " 条已删负载的归档记录没能摘除（第一条原因：" +
+                describeError(cleanupFailed[0] && cleanupFailed[0].message) + "），请点「清理孤儿记录」收尾"
+              : ""));
           return;
         }
-        finishOk("已清空回收站：" + deleted + " 个会话，" + releasedText(value && value.bytes));
+        if (cleanupFailed.length > 0) {
+          setConfirm(null);
+          setEmptyWord("");
+          setExpandedTrashId(null);
+          reloadAll();
+          showToast("error",
+            "回收站已清空：" + deleted + " 个会话，" + releasedText(value && value.bytes) +
+            "；但有 " + cleanupFailed.length + " 条归档记录与工作区槽位没能一并摘除（第一条原因：" +
+            describeError(cleanupFailed[0] && cleanupFailed[0].message) +
+            "）。请到归档页点「清理孤儿记录」收尾");
+          return;
+        }
+        setExpandedTrashId(null);
+        finishOk("已清空回收站：" + deleted + " 个会话，" + releasedText(value && value.bytes) +
+          (recordsCleaned > 0 ? "；同步摘除 " + recordsCleaned + " 条归档记录与工作区槽位" : ""));
       }), [finishOk, reloadAll, runExclusive, showToast]);
 
       // ---- 清理孤儿记录（记录还在、日志已经没了）----
       //
-      // 后端一并清理两类残留记录：归档孤儿（归档集合里有、盘上没日志）
-      // 与工作区残留槽位（workspace sessionIds 里有、盘上没日志、不在归档集合）。
-      // 负载还在回收站里的条目会被后端跳过（reason:"in-trash"）：还原路径
-      // 依赖归档态与工作区槽位，此刻摘掉索引，还原出来的会话将不可见。
+      // 0.4.0 起后端一并清理两类残项：归档孤儿（归档集合里有、盘上没日志）
+      // 与工作区鬼影槽位（workspace sessionIds 里挂着、盘上没日志、不归档）。
+      // 已移入回收站的归档记录会被后端 collectArchived 过滤掉（不在归档列表
+      // 显示），不会出现在本入口的目标集合里；清理只摘索引：不搬文件、不写
+      // 回收站、也不永久删除回收站负载（那些由回收站 tab 的永久删除/清空管）。
+      // 纯鬼影槽位的负载在回收站时归 skipped[{reason:"in-trash"}] —— 还原路径
+      // 依赖那个槽位。
       //
       // 批量走 all:true，目标集合由后端按当前盘面重算 —— 与「全部移入」同理由：
-      // 前端列表被 LIST_LIMIT 截断，把可见 id 发回去会静默漏清。
+      // 前端列表被 LIST_LIMIT 截过，把可见 id 发回去会静默漏清。
       const removeOrphans = useCallback((payload, key) => runExclusive(key, async () => {
         setConfirmError(null);
         let value;
@@ -898,7 +1422,7 @@ window.__ModuleLoader__.load({
           const inTrash = skipped.filter((entry) => entry && entry.reason === "in-trash");
           const notOrphan = skipped.length - inTrash.length;
           if (inTrash.length > 0) {
-            parts.push(inTrash.length + " 条的负载还在回收站（先还原或永久删除，再来清理记录）");
+            parts.push(inTrash.length + " 条的负载还在回收站（先从回收站还原或永久删除）");
           }
           if (notOrphan > 0) {
             parts.push(notOrphan + " 条此刻已经不是缺日志条目（未改动）");
@@ -916,9 +1440,9 @@ window.__ModuleLoader__.load({
       // 与单条的差别只有「目标集合」和「回执怎么读」，三条原则不变：
       //   ① 不做乐观更新：搬完后按后端真值重拉两个列表；
       //   ② 不回前端自己算的 id 列表：只发当前 query，目标集合由后端重算
-      //      （前端列表被 LIST_LIMIT 截断，照它删会静默漏删）；
+      //      （前端列表被 LIST_LIMIT 截过，照它删会静默漏删）；
       //   ③ 部分完成必须如实播报：后端逐条回报 skipped/failed，有跳过就
-      //      **不能**说「已全部移入」—— 否则用户会误以为列表已清空。
+      //      **不能**说「已全部移入」—— 那是在撒谎，用户会以为列表干净了。
       const trashAllArchived = useCallback((stopActivity, scopeQuery) => runExclusive("trashAll", async () => {
         setConfirmError(null);
         let value;
@@ -926,13 +1450,13 @@ window.__ModuleLoader__.load({
           value = await callApi("trash/all", {
             confirm: true,
             stopActivity: stopActivity === true,
-            // 使用点开面板时固定的范围，而不是此刻的 query
+            // 用点开面板那一刻钉下的范围，而不是此刻的 query
             query: scopeQuery.length > 0 ? scopeQuery : undefined,
           });
         } catch (error) {
           if (!aliveRef.current) return;
-          // 500 no-registry 这类整体失败：面板留着就地说明，别让用户以为
-          // 已经删了一半。此时一条都没搬（后端在动文件前就失败了）。
+          // 整体失败（如 500）：面板留着就地说明，别让用户以为已经删了一半。
+          // 批量软删对 registry 零依赖，不存在「搬到一半才发现拿不到 registry」的中间态。
           setConfirmError("全部移入回收站失败：" + describeError(error) + "。本次没有移动任何会话。");
           return;
         }
@@ -945,8 +1469,8 @@ window.__ModuleLoader__.load({
         const released = releasedText(data.bytes);
 
         // 有失败 / 有跳过：都要在面板里说清，不能只弹 toast。
-        // 拆分原因：活动跳过（可以改选项重试）、缺日志跳过（重试也没用）、
-        // 失败（需要查看宿主日志）。
+        // 拆分原因：活体跳过（可以改选项重试）、缺日志跳过（重试也没用）、
+        // 失败（要人去看日志）。
         const activeSkips = skipped.filter((entry) => entry && entry.reason === "session-active");
         const noLogSkips = skipped.filter((entry) => entry && entry.reason === "no-log");
         const problems = [];
@@ -972,11 +1496,10 @@ window.__ModuleLoader__.load({
           setConfirm(null);
           setTrashAllWord("");
           setConfirmError(null);
-          // 软删不摘归档集合：刚删的行会以「日志缺失」状态留在列表里，
-          // 这是预期状态（会话继续隐藏，等回收站清掉后由「清理孤儿记录」收尾）。
-          // 这里说明预期，避免用户把「仍在列表里」误认为没有删掉。
+          // 刚移入回收站的会话会从归档列表隐藏（归档集合仍保留 id 供还原，
+          // 永久删除时由后端自动摘掉），只在回收站 tab 里显示。这里把预期说清。
           showToast("ok", "已把 " + trashed + " 个会话移入回收站，" + released +
-            "；可在回收站还原或永久删除（列表里留下的「日志缺失」行属正常，永久删除后可清理）");
+            "；已从归档列表移走，可在回收站还原或永久删除");
           return;
         }
         // 有问题的情形：**不关面板**，就地展示明细，用户可以立刻重试
@@ -991,12 +1514,13 @@ window.__ModuleLoader__.load({
 
       // ---- tab 键盘导航（左/右切换，切完把焦点交给新 tab） ----
       const onTabKeyDown = useCallback((event) => {
+        if (isBusy) return; // 写操作在途时禁止切 tab（与按钮 disabled 同一道闸）
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
         event.preventDefault();
         const next = tab === "archive" ? "trash" : "archive";
         pendingTabFocusRef.current = true;
         setTab(next);
-      }, [tab]);
+      }, [tab, isBusy]);
 
       useEffect(() => {
         if (!pendingTabFocusRef.current) return;
@@ -1006,19 +1530,71 @@ window.__ModuleLoader__.load({
       }, [tab]);
 
       //#region 渲染片段
+      // 归档行与回收站行共用同一套详情面板：loading / 硬错误 / 成功（正文或空态/软错误）
+      // 三态容器都带同一个 id（与行的 aria-controls 对应），文案与重试入口保持原样。
+      const renderDetailPanel = (state, detailId, detailKey, displayId) => {
+        if (state === null || (state.loading && state.value === null)) {
+          return el("div", { className: "dam-detail", key: "detail", id: detailId },
+            loadingBox("正在读取会话详情…"));
+        }
+        if (state.error !== null) {
+          return el("div", { className: "dam-detail", key: "detail", id: detailId },
+            errorBox(state.error, () => retryDetail(detailKey)));
+        }
+        const value = state.value && typeof state.value === "object" ? state.value : {};
+        const message = typeof value.firstUserMessage === "string" && value.firstUserMessage.trim().length > 0
+          ? value.firstUserMessage
+          : null;
+        const eventCount = Number(value.eventCount);
+        // 后端走前缀解帧时没见过文件后半段，eventCount 只是下界。
+        // 精确值印 "事件 N 条"，近似值必须印 "事件 ≥N 条" —— 把下界当准确值
+        // 报出去就是在编数字。
+        const exact = value.eventCountExact !== false;
+        const eventText = Number.isFinite(eventCount)
+          ? (exact ? "事件 " + countText(eventCount, "—") + " 条" : "事件 ≥" + countText(eventCount, "—") + " 条")
+          : null;
+        // 后端在解压/读盘失败时**仍回 ok:true**，把原因放在 value.error 里（日志坏了不是
+        // 接口错误）。只按 firstUserMessage 为空来判断会把它误报成"会话没有发言"，
+        // 所以先看 error，把真实原因说出来。
+        const softError = detailSoftError(value);
+        return el("div", { className: "dam-detail", key: "detail", id: detailId },
+          el("div", { className: "dam-detailHead" },
+            el("span", { className: "dam-detailLabel" }, "首条用户消息"),
+            eventText !== null ? el("span", null, eventText) : null,
+            el("span", { className: "dam-mono", title: displayId }, "ID " + shortId(displayId))),
+          message !== null
+            ? el("pre", { className: "dam-msg" }, message)
+            : el("div", { className: "dam-hint" + (softError !== null ? " dam-detailHint" : "") },
+                softError !== null
+                  ? "读不出这个会话的正文：" + softError
+                  : "该会话没有可读取的用户发言（日志格式可能已变更，或会话为空）",
+                // 软错误不进缓存：给一个就地重试入口，重新请求解压/读盘
+                softError !== null
+                  ? el("button", {
+                      className: "dam-btn",
+                      type: "button",
+                      onClick: () => retryDetail(detailKey),
+                    }, "重试")
+                  : null));
+      };
+
       const toggleDetail = (sessionId) => {
         setExpandedId((prev) => (prev === sessionId ? null : sessionId));
+      };
+
+      const toggleTrashDetail = (trashedId) => {
+        setExpandedTrashId((prev) => (prev === trashedId ? null : trashedId));
       };
 
       const renderArchiveRow = (item) => {
         const open = expandedId === item.sessionId;
         // 目录兜底文案刻意写成「该会话没有记录目录」而不是「无目录记录」：
-        // 少了目录不代表这个会话没有在某个目录里运行过，只代表两个数据源
-        // （workspace 归属 / projcache）都没有记录，避免读者误解。
+        // 少了目录不代表这个会话没有在某个目录里跑过，只代表两个数据源
+        // （workspace 归属 / projcache）都没留下记录，读数的人不该误会。
         const cwd = typeof item.cwd === "string" && item.cwd.length > 0 ? item.cwd : "（该会话没有记录目录）";
         const confirmHere = confirm !== null && confirm.id === item.sessionId ? confirm.kind : null;
         // 元信息按「可缺省」拼装：createdAt 可能拿不到（projcache 与文件
-        // birthtime 都没有），同时省略它前面的分隔符，避免行尾出现多余的「·」
+        // birthtime 都没有），那时连它前面的分隔符一起省掉，避免行尾挂一个孤零零的「·」
         const createdAt = Number(item.createdAt);
         const hasCreatedAt = Number.isFinite(createdAt) && createdAt > 0;
         const meta = [
@@ -1035,8 +1611,9 @@ window.__ModuleLoader__.load({
           el("span", { className: "dam-sep", "aria-hidden": "true" }, "·"),
           el("span", { title: "最后更新 " + formatDateTime(item.updatedAt) }, formatRelative(item.updatedAt, now)),
           item.pinned === true ? el("span", { className: "dam-badge" }, "已固定") : null,
-          // 后端 hasLog=false 表示归档集合里有它、但磁盘上找不到日志（孤儿条目）。
-          // 这种条目点「恢复」只是改索引、不会让会话回来，必须显式标出来。
+          // 后端 hasLog=false 表示归档集合里有它、但磁盘上找不到日志（孤儿条目）：
+          // 点「恢复」只是改索引、不会让会话回来，必须显式标出来。已移入回收站
+          // 的归档记录已被后端从列表过滤（只在回收站 tab 显示），这里只会是真孤儿。
           item.hasLog === false
             ? el("span", { className: "dam-badge dam-badgeWarn", title: "索引里有它，但磁盘上找不到会话日志" }, "日志缺失")
             : null,
@@ -1068,72 +1645,46 @@ window.__ModuleLoader__.load({
               el("button", {
                 className: "dam-btn dam-btnPrimary",
                 type: "button",
-                disabled: isBusy,
-                onClick: () => setConfirm({ kind: "restore", id: item.sessionId }),
+                // 日志缺失的条目没有可恢复的内容：按钮保留但禁用，只留下「清理记录」这个真能生效的动作
+                disabled: isBusy || item.hasLog === false,
+                title: item.hasLog === false
+                  ? "日志缺失，没有可恢复的内容；请用「清理记录」从归档集合里移除这条记录"
+                  : undefined,
+                "aria-label": "恢复「" + titleOf(item) + "」",
+                onClick: () => beginConfirm({ kind: "restore", id: item.sessionId }),
               }, "恢复"),
-              // 缺日志的条目没有文件可搬，点「移入回收站」必然返回 404 not-found，
-              // 所以这一行将其替换为唯一有效的操作：只从归档集合摘掉这个 id。
+              // 缺日志的条目没有文件可搬，点「移入回收站」必然 404 not-found，
+              // 所以这行把它换成唯一真能生效的动作：只从归档集合摘掉这个 id。
               item.hasLog === false
                 ? el("button", {
                     className: "dam-btn dam-btnDanger",
                     type: "button",
                     disabled: isBusy,
                     title: "这条记录磁盘上没有会话日志，只能从归档集合移除（不进回收站、不可还原）",
-                    onClick: () => setConfirm({ kind: "orphans", id: item.sessionId }),
+                    "aria-label": "清理记录「" + titleOf(item) + "」",
+                    onClick: () => beginConfirm({ kind: "orphans", id: item.sessionId }),
                   }, "清理记录")
                 : el("button", {
                     className: "dam-btn",
                     type: "button",
                     disabled: isBusy,
                     title: "移入回收站（软删：文件移到本插件回收站目录，可还原）",
-                    onClick: () => setConfirm({ kind: "trash", id: item.sessionId, stopActivity: false }),
+                    "aria-label": "移入回收站「" + titleOf(item) + "」",
+                    onClick: () => beginConfirm({ kind: "trash", id: item.sessionId, stopActivity: false }),
                   }, "移入回收站")))];
 
           // 详情面板：只有展开且详情确属这一行时才渲染，避免闪出上一行的内容
           if (open) {
-            const state = detailState !== null && detailState.id === item.sessionId ? detailState : null;
-            if (state === null || (state.loading && state.value === null)) {
-              rows.push(el("div", { className: "dam-detail", key: "detail" }, loadingBox("正在读取会话详情…")));
-            } else if (state.error !== null) {
-              rows.push(el("div", { className: "dam-detail", key: "detail" },
-                errorBox(state.error, () => openDetail(item.sessionId))));
-            } else {
-              const value = state.value && typeof state.value === "object" ? state.value : {};
-              const message = typeof value.firstUserMessage === "string" && value.firstUserMessage.trim().length > 0
-                ? value.firstUserMessage
-                : null;
-              const eventCount = Number(value.eventCount);
-              // 后端走前缀解帧时没见过文件后半段，eventCount 只是下界。
-              // 精确值印 "事件 N 条"，近似值必须印 "事件 ≥N 条" —— 把下界当准确值
-              // 报出去就是在编数字。
-              const exact = value.eventCountExact !== false;
-              const eventText = Number.isFinite(eventCount)
-                ? (exact ? "事件 " + countText(eventCount, "—") + " 条" : "事件 ≥" + countText(eventCount, "—") + " 条")
-                : null;
-              // 后端在解压/读盘失败时**仍回 ok:true**，把原因放在 value.error 里（日志坏了不是
-              // 接口错误）。只按 firstUserMessage 为空来判断会把它误报成"会话没有发言"，
-              // 所以先看 error，把真实原因说出来。
-              const softError = typeof value.error === "string" && value.error.trim().length > 0
-                ? value.error.trim()
-                : null;
-              rows.push(el("div", { className: "dam-detail", key: "detail", id: "dam-detail-" + item.sessionId },
-                el("div", { className: "dam-detailHead" },
-                  el("span", { className: "dam-detailLabel" }, "首条用户消息"),
-                  eventText !== null ? el("span", null, eventText) : null,
-                  el("span", { className: "dam-mono", title: item.sessionId }, "ID " + shortId(item.sessionId))),
-                message !== null
-                  ? el("pre", { className: "dam-msg" }, message)
-                  : el("div", { className: "dam-hint" },
-                      softError !== null
-                        ? "读不出这个会话的正文：" + softError
-                        : "该会话没有可读取的用户发言（日志格式可能已变更，或会话为空）")));
-            }
+            const detailKey = archiveDetailKey(item.sessionId);
+            const state = detailState !== null && detailState.id === detailKey ? detailState : null;
+            rows.push(renderDetailPanel(state, "dam-detail-" + item.sessionId, detailKey, item.sessionId));
           }
 
           if (confirmHere === "restore") {
             rows.push(el(ConfirmStrip, {
               key: "confirm",
               text: "恢复「" + titleOf(item) + "」？它只会从归档集合中移出、回到原工作区，不改动磁盘上的任何文件。",
+              error: confirmError,
               cancelDisabled: isBusy,
               actions: [{
                 label: busyKey === "restore:" + item.sessionId ? "恢复中…" : "确认恢复",
@@ -1155,8 +1706,8 @@ window.__ModuleLoader__.load({
                 checked: confirm !== null && confirm.stopActivity === true,
                 disabled: isBusy,
                 onChange: (checked) => {
-                  // 用户正在按提示修改选项：立即清除「勾选后重试」的错误提示，
-                  // 避免勾选后仍显示该提示。
+                  // 用户已经在按提示改选项了：立刻撤掉那条「勾选后再重试」的错误，
+                  // 否则他勾完还看着一句让他勾选的话。
                   setConfirmError(null);
                   setConfirm((prev) => (prev === null ? prev : Object.assign({}, prev, { stopActivity: checked })));
                 },
@@ -1180,7 +1731,7 @@ window.__ModuleLoader__.load({
               text: "把「" + titleOf(item) + "」这条日志缺失的记录清掉？" +
                 "它磁盘上没有会话日志，所以这个操作不搬文件、不进回收站，也没有还原入口。" +
                 "清理会同时摘掉归档集合里的 id 和工作区里残留的槽位；" +
-                "若它的负载还在回收站里，会被跳过（先还原或永久删除再清）。",
+                "回收站里的归档会话不出现在本列表，请到回收站还原或永久删除。",
               error: confirmError,
               cancelDisabled: isBusy,
               actions: [{
@@ -1201,12 +1752,30 @@ window.__ModuleLoader__.load({
       };
 
       const renderTrashRow = (entry) => {
+        // 与归档行一致的展开态：详情 key / 容器 id / 显示用 id 都由 trashedId 派生
+        const open = expandedTrashId === entry.trashedId;
+        const detailKey = trashDetailKey(entry.trashedId);
+        const detailId = "dam-trash-detail-" + entry.trashedId;
         // 与归档行同一句兜底文案：回收站条目同样只代表「两个数据源都没记录目录」
         const cwd = typeof entry.cwd === "string" && entry.cwd.length > 0 ? entry.cwd : "（该会话没有记录目录）";
         const confirmHere = confirm !== null && confirm.id === entry.trashedId ? confirm.kind : null;
+        const corrupt = entry.corrupt === true;
         const rows = [
           el("div", { className: "dam-row", key: "row" },
-            el("div", { className: "dam-rowMain", style: { cursor: "default" } },
+            el("div", {
+              className: "dam-rowMain",
+              role: "button",
+              tabIndex: 0,
+              "aria-expanded": open ? "true" : "false",
+              "aria-controls": detailId,
+              title: open ? "收起详情" : "展开详情（首条用户消息）",
+              onClick: () => toggleTrashDetail(entry.trashedId),
+              onKeyDown: (event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                toggleTrashDetail(entry.trashedId);
+              },
+            },
               el("div", {
                 className: "dam-rowTitle" + (entry.hasTitle === false ? " dam-rowTitleUntitled" : ""),
                 title: entry.hasTitle === false ? "这个会话没有标题（没有用户消息）" : entry.title,
@@ -1222,29 +1791,45 @@ window.__ModuleLoader__.load({
                   ? el("span", { className: "dam-badge dam-badgeWarn", title: "删除前处于归档状态" }, "原归档")
                   : null,
                 // 后端在 meta.json 损坏/缺失时仍列出该目录（让用户能看见并清掉），置 corrupt=true
-                entry.corrupt === true
+                corrupt
                   ? el("span", { className: "dam-badge dam-badgeWarn", title: "meta.json 缺失或损坏，只能永久删除" }, "元数据损坏")
                   : null)),
             el("div", { className: "dam-rowActions" },
               el("button", {
                 className: "dam-btn",
                 type: "button",
-                disabled: isBusy,
-                onClick: () => setConfirm({ kind: "trashRestore", id: entry.trashedId }),
+                // 元数据损坏/缺失时无法确定原位置，还原按钮保留但禁用；永久删除保持可用
+                disabled: isBusy || corrupt,
+                title: corrupt
+                  ? "元数据缺失或损坏，无法确定原位置，只能永久删除"
+                  : undefined,
+                "aria-label": "还原「" + titleOf(entry) + "」",
+                onClick: () => beginConfirm({ kind: "trashRestore", id: entry.trashedId }),
               }, "还原"),
               el("button", {
                 className: "dam-btn dam-btnDanger",
                 type: "button",
                 disabled: isBusy,
                 title: "永久删除：会话日志从磁盘彻底删除，不可恢复",
-                onClick: () => setConfirm({ kind: "purge", id: entry.trashedId }),
+                "aria-label": "永久删除「" + titleOf(entry) + "」",
+                onClick: () => beginConfirm({ kind: "purge", id: entry.trashedId }),
               }, "永久删除"))),
         ];
+
+        // 详情面板：与归档行共用同一渲染函数；只有展开且详情确属这一行时才渲染
+        if (open) {
+          const state = detailState !== null && detailState.id === detailKey ? detailState : null;
+          const displayId = typeof entry.sessionId === "string" && entry.sessionId.length > 0
+            ? entry.sessionId
+            : entry.trashedId;
+          rows.push(renderDetailPanel(state, detailId, detailKey, displayId));
+        }
 
         if (confirmHere === "trashRestore") {
           rows.push(el(ConfirmStrip, {
             key: "confirm",
             text: "从回收站还原「" + titleOf(entry) + "」？文件会回到原目录，并恢复为删除前的归档状态。",
+            error: confirmError,
             cancelDisabled: isBusy,
             actions: [{
               label: busyKey === "trashRestore:" + entry.trashedId ? "还原中…" : "确认还原",
@@ -1263,8 +1848,10 @@ window.__ModuleLoader__.load({
             text: [
               "永久删除「" + titleOf(entry) + "」？",
               el("b", { key: "b" }, "此操作不可恢复"),
-              "——会话日志将从磁盘彻底删除（释放约 " + formatBytes(entry.bytes) + "），没有第二次机会。",
+              "——会话日志将从磁盘彻底删除（释放约 " + formatBytes(entry.bytes) +
+                "），对应的归档记录与工作区槽位也会一并摘除，没有第二次机会。",
             ],
+            error: confirmError,
             cancelDisabled: isBusy,
             actions: [{
               label: busyKey === "purge:" + entry.trashedId ? "删除中…" : "永久删除",
@@ -1277,7 +1864,7 @@ window.__ModuleLoader__.load({
         }
 
         return el("div", {
-          className: "dam-item dam-itemOpen",
+          className: "dam-item" + (open ? " dam-itemOpen" : ""),
           key: entry.trashedId,
           role: "listitem",
         }, rows);
@@ -1299,19 +1886,15 @@ window.__ModuleLoader__.load({
         : trashTotalBytes;
       const scannedHint = archiveScannedAt !== null
         ? "最近扫描 " + formatDateTime(archiveScannedAt)
-        : "数据来自本地会话目录";
+        : "数据来自本机会话目录";
 
-      const archiveCountText = (() => {
-        if (archiveItems === null) return "正在扫描…";
-        const shown = archiveItems.length;
-        if (query.length > 0) return "匹配 " + shown + " 条";
-        if (archiveTotal > shown) return "共 " + archiveTotal + " 条 · 已列出 " + shown + " 条（用搜索缩小范围）";
-        return "共 " + archiveTotal + " 条";
-      })();
+      const archiveCountText = archiveItems === null
+        ? "正在扫描…"
+        : archiveCountLabel(archiveItems.length, archiveTotal, query);
 
       const trashCountText = trashEntries === null
         ? "正在读取…"
-        : "共 " + trashEntries.length + " 条 · 占用 " + formatBytes(trashBytesValue);
+        : trashCountLabel(visibleTrashEntries.length, trashEntries.length, formatBytes(trashBytesValue), trashSearchQuery);
 
       const renderArchiveTab = () => {
         const hasItems = Array.isArray(archiveItems) && archiveItems.length > 0;
@@ -1321,13 +1904,16 @@ window.__ModuleLoader__.load({
           el("div", { className: "dam-search" },
             el("input", {
               className: "dam-inp dam-searchInp",
-              // 刻意用 text 而不是 search：Chromium 会为 type=search 额外绘制原生
-              // 清除按钮，与本插件自绘的按钮并排出现，且原生按钮样式不跟随主题。
-              // 自绘可保证只有一处清除入口，并保持可控与可访问。
+              // 刻意用 text 而不是 search：Chromium 会给 type=search 额外画一个
+              // 原生清除按钮，与本插件自绘的那个并排出现（实测截图里两个 × 挨着），
+              // 且原生那个的样式不跟主题。自绘的才能保证只有一处、可控可访问。
               type: "text",
               value: searchInput,
               placeholder: "搜索标题、目录或工作区…",
               "aria-label": "搜索归档会话",
+              // 确认条打开或写操作在途时锁住搜索：输入把确认条所在行过滤掉的话，
+              // 失败原因（confirmError）会暂时无处可见，confirm 悬挂还会让自动刷新一直暂停
+              disabled: isBusy || confirm !== null,
               onChange: (event) => setSearchInput(event.target.value),
             }),
             searchInput.length > 0
@@ -1336,13 +1922,20 @@ window.__ModuleLoader__.load({
                   type: "button",
                   title: "清空搜索",
                   "aria-label": "清空搜索",
+                  disabled: isBusy || confirm !== null,
                   onClick: () => {
                     setSearchInput("");
-                    setQuery(""); // 清空立刻生效，不必等防抖计时
+                    setQuery(""); // 清空立刻生效，不必等搜索防抖（SEARCH_DEBOUNCE_MS）
                   },
                 }, "×")
               : null),
           el("div", { className: "dam-toolbarRight" },
+            el("span", {
+              className: "dam-hint",
+              // 秒数从 AUTO_REFRESH_MS 换算，不写死第二份事实
+              title: "列表来自本机会话目录；面板打开期间会在后台自动刷新（宿主归档变化即时刷新，另有 " +
+                (AUTO_REFRESH_MS / 1000) + " 秒兜底轮询）",
+            }, scannedHint),
             el("span", { className: "dam-hint" }, archiveCountText),
             el("button", {
               className: "dam-btn",
@@ -1356,10 +1949,10 @@ window.__ModuleLoader__.load({
               // 孤儿条目可能不在当前可见列表里（LIST_LIMIT / 搜索过滤），目标由后端
               // 全量重算，所以不按 hasItems 禁用；只要没有别的操作在途就能点。
               disabled: isBusy,
-              title: "清理「记录还在、日志已经没了」的条目：归档孤儿 + 工作区残留槽位（只修改索引，不进回收站）",
+              title: "清理「记录还在、日志已经没了」的残项：归档孤儿 + 工作区里残留的鬼影槽位（只摘索引，不搬文件、不进回收站）",
               onClick: () => {
                 setConfirmError(null);
-                setConfirm({ kind: "orphansAll" });
+                beginConfirm({ kind: "orphansAll" });
               },
             }, "清理孤儿记录"),
             el("button", {
@@ -1371,30 +1964,30 @@ window.__ModuleLoader__.load({
               title: !hasItems
                 ? (query.length > 0 ? "当前筛选结果为空" : "归档列表是空的")
                 : (query.length > 0
-                    ? "把当前搜索结果（" + archiveItems.length + " 条）全部移入回收站"
+                    ? "把当前搜索结果（" + archiveTotal + " 条）全部移入回收站"
                     : "把归档列表里的全部会话移入回收站"),
               onClick: () => {
                 setTrashAllWord("");
                 setConfirmError(null);
-                // 把范围固定在点开那一刻的 query 上：点开之后再修改搜索框或触发
-                // 防抖，面板显示的范围与请求处理的范围仍然一致，不会中途改变目标。
-                setConfirm({ kind: "trashAll", stopActivity: false, query: query });
+                // 把范围钉在点开那一刻的 query 上：点开之后再改搜索框/再触发
+                // 防抖，面板说的和请求删的仍然是同一批，不会中途换目标。
+                beginConfirm({ kind: "trashAll", stopActivity: false, query: query });
               },
             }, query.length > 0 ? "移走筛选结果" : "全部移入回收站"))));
 
-        // 「全部移入回收站」确认面板：与清空回收站相同（需手动输入确认词解锁），
+        // 「全部移入回收站」确认面板：与清空回收站同款（要手输确认词才解锁），
         // 区别是它保留每个会话的原始位置信息，事后可逐条还原。
         //
         // 数量必须用 archiveTotal（后端按 query 过滤后的**全量**）而不是
-        // archiveItems.length（被 LIST_LIMIT 截断后的可见条数）：后端处理的是
-        // 整个筛选范围，按可见数播报会少报实际数量。
+        // archiveItems.length（被 LIST_LIMIT 截过的可见条数）：后端删的是整个
+        // 筛选范围，按可见数播报就是在少报 —— 用户以为只删 200 条，实际删了 336。
         //
         // 但 archiveTotal 只有在上一次 list 响应回来之后才代表当前 query。
-        // 搜索有防抖 + 请求往返，这段时间里点开面板会拿到「上一次查询」
-        // 的条数，而确认后处理的是「当前查询」的范围，两者不一致。
-        // 所以这里先校验列表是否已跟上当前 query，没跟上就不显示确认按钮。
+        // 搜索有 SEARCH_DEBOUNCE_MS（150ms）防抖 + 请求往返，这段时间里点开面板会拿到「上一次查询」
+        // 的条数，而确认后删的是「当前查询」的范围 —— 说的和做的不同。
+        // 所以这里先校验列表是否已跟上当前 query，没跟上就不给确认按钮。
         if (confirm !== null && confirm.kind === "trashAll") {
-          // 范围使用点开面板那一刻固定的 query，不是此刻搜索框里的值
+          // 范围用点开面板那一刻钉下的 query，不是此刻搜索框里的值
           const scopeQuery = typeof confirm.query === "string" ? confirm.query : "";
           const listSynced = archiveQueryApplied === scopeQuery;
           const targetCount = listSynced ? archiveTotal : 0;
@@ -1432,7 +2025,7 @@ window.__ModuleLoader__.load({
               },
             },
             error: confirmError,
-            // 范围未同步时不允许填写确认词：否则会按旧数量处理新范围
+            // 范围没跟上时连确认词都不给填：否则会按旧条数删新范围
             word: {
               value: trashAllWord,
               placeholder: "输入「" + TRASH_ALL_CONFIRM_WORD + "」",
@@ -1455,20 +2048,23 @@ window.__ModuleLoader__.load({
           }));
         }
 
-        // 「清理孤儿记录」确认面板：目标是全量「记录还在、日志已经没了」的残留记录
-        // （归档孤儿 + 工作区残留槽位），由后端按盘面重算，与当前搜索范围、
-        // LIST_LIMIT 都无关，因此不需要确认词，也不会影响有日志的会话。
-        // 仍需要二次确认：清理后记录从列表消失，没有还原入口。负载还在回收站
-        // 里的条目后端会跳过（还原路径依赖归档态与槽位）。
+        // 「清理孤儿记录」确认面板：目标是全量「记录还在、日志已经没了」的残项
+        // （归档孤儿 + 工作区鬼影槽位），由后端按盘面重算，与当前搜索范围、
+        // LIST_LIMIT 都无关，所以既不需要确认词，也不会误伤有日志的会话。
+        // 仍要二次确认：摘掉后记录就从列表消失，没有还原入口。已移入回收站的
+        // 归档会话不在本列表显示，也不在本入口目标集合里（走回收站 tab 处理）。
         if (confirm !== null && confirm.kind === "orphansAll") {
           children.push(el(ConfirmStrip, {
             key: "orphansAllConfirm",
             panel: true,
             tone: "danger",
             text: [
-              "把所有日志缺失的记录清掉？（归档孤儿 + 工作区残留槽位）这些条目磁盘上找不到会话日志，",
-              "所以只修改索引记录：不搬文件、不写回收站、也没有还原入口。数量由后端全量重算，",
-              "不受当前搜索范围影响；有日志的会话不会被改动。负载还在回收站里的条目会被跳过。",
+              "把所有日志缺失的记录清掉？（归档孤儿 + 工作区里残留的鬼影槽位）这些条目磁盘上找不到会话日志，",
+              "所以只摘索引：不搬文件、不写回收站、也没有还原入口。",
+              // 列表未加载时 orphanScopeText 不报可见条数（避免把「还没拿到」说成 0 条）；
+              // 已加载时才给可见参考数，并始终说明最终目标由后端全量重算。
+              orphanScopeText(archiveItems),
+              "请到回收站还原或永久删除。",
             ],
             error: confirmError,
             cancelDisabled: isBusy,
@@ -1502,12 +2098,17 @@ window.__ModuleLoader__.load({
           children.push(el("div", { key: "error" },
             errorBox(archiveError, () => archiveReload())));
         } else if (!hasItems) {
+          // 归档集合里的记录全在回收站时列表会是空的：必须指向回收站 tab，
+          // 否则「还没有归档的会话」会被当成归档丢了/数据没了。
+          const hiddenInTrash = Number.isFinite(statsTrashed) && statsTrashed > 0;
           children.push(el("div", { key: "empty" },
             emptyBox(
-              query.length > 0 ? "没有匹配的归档会话" : "还没有归档的会话",
+              query.length > 0 ? "没有匹配的归档会话" : (hiddenInTrash ? "没有可显示的归档会话" : "还没有归档的会话"),
               query.length > 0
                 ? "换个关键词试试：搜索覆盖标题、目录与工作区名（不搜会话正文）。"
-                : "在 DSH 里把会话归档后，它们会出现在这里；恢复只改归档集合，不动磁盘文件。")));
+                : (hiddenInTrash
+                    ? "回收站里有 " + statsTrashed + " 条会话：已移入回收站的归档会话只在「回收站」页显示，可到那里还原或永久删除。"
+                    : "在 DSH 里把会话归档后，它们会出现在这里；恢复只改归档集合，不动磁盘文件。"))));
         } else {
           children.push(el("div", {
             className: "dam-list",
@@ -1517,17 +2118,45 @@ window.__ModuleLoader__.load({
           }, archiveItems.map((item) => renderArchiveRow(item))));
         }
 
-        return el("div", { className: "dam-tabPanel", role: "tabpanel", id: "dam-panel-archive", "aria-label": "归档" }, children);
+        return el("div", { className: "dam-tabPanel", role: "tabpanel", id: "dam-panel-archive", "aria-labelledby": "dam-tab-archive" }, children);
       };
 
       const renderTrashTab = () => {
         const entries = Array.isArray(trashEntries) ? trashEntries : [];
         const hasItems = entries.length > 0;
+        // 搜索只过滤已加载的 entries（纯前端），清空回收站仍按全量 entries 计
+        const matched = visibleTrashEntries;
+        const hasMatches = matched.length > 0;
+        // 与归档页同一道锁：确认条打开或写操作在途时锁住搜索框与清除按钮
+        const searchLocked = isBusy || confirm !== null;
         const children = [];
 
         children.push(el("div", { className: "dam-toolbar", key: "toolbar" },
-          el("span", { className: "dam-hint" }, trashCountText),
+          el("div", { className: "dam-search" },
+            el("input", {
+              className: "dam-inp dam-searchInp",
+              // 同归档页：用 text 不用 search，避免 Chromium 再画一个不跟主题的原生清除按钮
+              type: "text",
+              value: trashSearchInput,
+              placeholder: "搜索标题、目录或会话 ID…",
+              "aria-label": "搜索回收站会话",
+              // 确认条打开或写操作在途时锁住搜索：避免把确认条所在行过滤掉后
+              // 失败原因无处可见，confirm 悬挂还会让自动刷新一直暂停
+              disabled: searchLocked,
+              onChange: (event) => setTrashSearchInput(event.target.value),
+            }),
+            trashSearchInput.length > 0
+              ? el("button", {
+                  className: "dam-searchClear",
+                  type: "button",
+                  title: "清空搜索",
+                  "aria-label": "清空搜索",
+                  disabled: searchLocked,
+                  onClick: () => setTrashSearchInput(""),
+                }, "×")
+              : null),
           el("div", { className: "dam-toolbarRight" },
+            el("span", { className: "dam-hint" }, trashCountText),
             el("button", {
               className: "dam-btn",
               type: "button",
@@ -1537,25 +2166,29 @@ window.__ModuleLoader__.load({
             el("button", {
               className: "dam-btn dam-btnDanger",
               type: "button",
+              // 清空作用于全量条目，不受搜索过滤影响：可用性按全量条目数判断
               disabled: isBusy || !hasItems,
-              title: hasItems ? "永久删除回收站内全部会话（需要输入确认词）" : "回收站是空的",
+              title: hasItems ? "永久删除回收站内全部会话（需要输入确认词，不受当前搜索影响）" : "回收站是空的",
               onClick: () => {
                 setEmptyWord("");
-                setConfirm({ kind: "empty" });
+                beginConfirm({ kind: "empty" });
               },
             }, "清空回收站"))));
 
-        // 清空回收站：输入确认词才解锁按钮（比"点两次"更能防止误操作）
+        // 清空回收站：输入确认词才解锁按钮（比"点两次"更能防手滑）。
+        // 范围永远是回收站全量 entries（不受搜索影响），文案里说清全部 N 条。
         if (confirm !== null && confirm.kind === "empty") {
           children.push(el(ConfirmStrip, {
             key: "emptyConfirm",
             panel: true,
             tone: "danger",
             text: [
-              "清空回收站会永久删除 " + entries.length + " 个会话（" + formatBytes(trashBytesValue) + "）。",
+              "清空回收站会永久删除回收站里的全部 " + entries.length + " 个会话（占用 " +
+                formatBytes(trashBytesValue) + "，不受当前搜索影响），并同步摘除它们在归档集合与工作区里的记录。",
               el("b", { key: "b" }, "此操作不可恢复"),
               "。确认请在下框输入「" + EMPTY_CONFIRM_WORD + "」。",
             ],
+            error: confirmError,
             word: {
               value: emptyWord,
               placeholder: "输入「" + EMPTY_CONFIRM_WORD + "」",
@@ -1577,6 +2210,17 @@ window.__ModuleLoader__.load({
           }));
         }
 
+        // 刷新失败但手里有上一次的回收站列表：与归档页同款错误条置顶，列表照常可读可操作
+        if (trashError !== null && hasItems) {
+          children.push(el("div", { className: "dam-state dam-stateErr", key: "errbar", role: "alert" },
+            el("span", { className: "dam-stateMsg" }, "刷新失败：" + trashError + "（下面是上一次的结果）"),
+            el("button", {
+              className: "dam-btn",
+              type: "button",
+              onClick: () => trash.reload(),
+            }, "重试")));
+        }
+
         if (trashError !== null && !hasItems) {
           children.push(el("div", { key: "error" }, errorBox(trashError, () => trash.reload())));
         } else if (trashEntries === null) {
@@ -1584,16 +2228,19 @@ window.__ModuleLoader__.load({
         } else if (!hasItems) {
           children.push(el("div", { key: "empty" },
             emptyBox("回收站是空的", "从归档列表「移入回收站」的会话会出现在这里，可随时还原或永久删除。")));
+        } else if (!hasMatches) {
+          children.push(el("div", { key: "empty" },
+            emptyBox("没有匹配的回收站条目", "换个关键词试试：搜索覆盖标题、目录与会话 ID。")));
         } else {
           children.push(el("div", {
             className: "dam-list",
             key: "list",
             role: "list",
             "aria-busy": trashLoading ? "true" : "false",
-          }, entries.map((entry) => renderTrashRow(entry))));
+          }, matched.map((entry) => renderTrashRow(entry))));
         }
 
-        return el("div", { className: "dam-tabPanel", role: "tabpanel", id: "dam-panel-trash", "aria-label": "回收站" }, children);
+        return el("div", { className: "dam-tabPanel", role: "tabpanel", id: "dam-panel-trash", "aria-labelledby": "dam-tab-trash" }, children);
       };
 
       // ---- 整页 ----
@@ -1615,6 +2262,8 @@ window.__ModuleLoader__.load({
             type: "button",
             role: "tab",
             id: "dam-tab-archive",
+            // 写操作在途时禁止切 tab：确认条挂在行内，切走会让在途操作失去可见上下文
+            disabled: isBusy,
             "aria-selected": tab === "archive" ? "true" : "false",
             "aria-controls": "dam-panel-archive",
             tabIndex: tab === "archive" ? 0 : -1,
@@ -1626,6 +2275,7 @@ window.__ModuleLoader__.load({
             type: "button",
             role: "tab",
             id: "dam-tab-trash",
+            disabled: isBusy,
             "aria-selected": tab === "trash" ? "true" : "false",
             "aria-controls": "dam-panel-trash",
             tabIndex: tab === "trash" ? 0 : -1,
@@ -1649,6 +2299,8 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       ensureCss();
+      runtime.ctx = ctx;
+      runtime.workspacesSource = resolveWorkspacesSource(ctx);
       // 侧栏图标（order 30：排在官方会话/插件/定时任务之后）
       ctx.slots.inject("sidebar.panellist", () =>
         ctx.slots.register(
@@ -1673,7 +2325,7 @@ window.__ModuleLoader__.load({
 
     exports.apply = apply;
     exports.inject = inject;
-    // 纯函数导出（供测试直接引用，不影响宿主只读 apply/inject 的用法）
+    // 纯函数导出（供测试/review 直接引用，不影响宿主只读 apply/inject 的用法）
     exports.__pure = Object.freeze({
       formatBytes: formatBytes,
       formatRelative: formatRelative,
@@ -1683,9 +2335,27 @@ window.__ModuleLoader__.load({
       countText: countText,
       // 破坏性操作的成功文案依赖它：必须来自后端回报的字节数，不能编造
       releasedText: releasedText,
-      // 409 session-active 的提示文案依赖它：activity 明细要转换成可读文本
+      // 409 session-active 的提示文案依赖它：activity 明细要压成一句人能读的话
       activityText: activityText,
       describeError: describeError,
+      // 详情软错误判定 / 搜索命中计数 / 可见缺日志条数 / 还原文案与半成功判定（纯逻辑，便于单测）
+      detailSoftError: detailSoftError,
+      archiveCountLabel: archiveCountLabel,
+      // 回收站搜索过滤 / 计数文案（纯前端过滤已加载条目）
+      filterTrashEntries: filterTrashEntries,
+      trashCountLabel: trashCountLabel,
+      // 详情复合 key 与请求体映射（归档 session:<id> / 回收站 trash:<id>）
+      archiveDetailKey: archiveDetailKey,
+      trashDetailKey: trashDetailKey,
+      detailRequestForKey: detailRequestForKey,
+      countNoLogItems: countNoLogItems,
+      orphanScopeText: orphanScopeText,
+      trashRestoreArchiveError: trashRestoreArchiveError,
+      trashRestoreSuccessText: trashRestoreSuccessText,
+      workspaceSnapshotSignature: workspaceSnapshotSignature,
+      resolveWorkspacesSource: resolveWorkspacesSource,
+      // 详情缓存 / 在途请求 controller 工厂（不依赖 React，行为测试可直接调用）
+      createDetailController: createDetailController,
     });
     // 内部件导出：ConfirmStrip 是纯组件、ArchiveManagerPage 是页面根组件，
     // 两者都只依赖 createElement，单测能直接渲染出元素树来断言结构。

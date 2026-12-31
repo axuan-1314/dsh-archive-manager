@@ -1,4 +1,4 @@
-// 鉴权与活动探针的边界测试。
+// A 扇区自有测试：鉴权与活动探针。
 //
 // 这两块都不是「业务逻辑」，而是安全与降级边界，所以不经过 HTTP 起服务，
 // 直接握 handler/探针本身：起服务的测试只能证明「某条路径能通」，证明不了
@@ -154,7 +154,7 @@ test("降级 handler：没有 requestRejection 的宿主上 warn 一次，且请
 
   assert.equal(hits.length, 3);
   const authWarns = log.warns.filter((entry) => /requestRejection is unavailable/.test(String(entry[0])));
-  assert.equal(authWarns.length, 1, "同一条降级警告只记录一次，避免重复填充日志");
+  assert.equal(authWarns.length, 1, "同一条降级警告只喊一次，避免刷满日志");
 });
 
 test("makeActivityProbe.probe 在没有 provider 时返回 []", async () => {
@@ -178,7 +178,7 @@ test("makeActivityProbe.probe 原样返回 provider 的活动条目", async () =
     async waterfall(name, payload, fallback) {
       assert.equal(name, "workspace/session-activity");
       // 真实 cordis 里 provider 用 next() 串起来，最终落到 fallback；
-      // 这里直接返回自身结果，等价于 provider 提前返回
+      // 这里直接返回自己那份，等价于「provider 抢答」
       const rest = await fallback();
       return [...entries, ...rest];
     },
@@ -207,7 +207,7 @@ test("makeActivityProbe.stop 在 provider 抛错时不抛出，只逐条 warn", 
     },
     async parallel(name, payload) {
       assert.equal(name, "workspace/session-stop");
-      assert.deepEqual(payload, { sessionId: "session-a" });
+      assert.deepEqual(payload, { sessionId: "session-a", sessionIds: ["session-a"] });
       throw new AggregateError([new Error("agent cancel failed"), new Error("job kill failed")]);
     },
   };
@@ -217,6 +217,29 @@ test("makeActivityProbe.stop 在 provider 抛错时不抛出，只逐条 warn", 
   assert.equal(warns.length, 2, "AggregateError 里每一条失败都要留痕");
   assert.match(String(warns[0][0]), /agent cancel failed/);
   assert.match(String(warns[1][0]), /job kill failed/);
+});
+
+test("makeActivityProbe.stop 能通知按 rc.1 方式解构 sessionIds 的监听方", async () => {
+  const stopped = [];
+  const warns = [];
+  // 照抄 DSH 0.4.0-rc.1 监听方的写法：直接解构 sessionIds 并遍历；
+  // 缺 sessionIds 时这里会 TypeError，probe.stop 会吞掉并只留 warn。
+  const rc1Listener = ({ sessionIds }) => {
+    for (const id of sessionIds) stopped.push(id);
+  };
+  const ctx = {
+    async waterfall() {
+      return [];
+    },
+    async parallel(name, payload) {
+      if (name === "workspace/session-stop") rc1Listener(payload);
+    },
+  };
+  const probe = makeActivityProbe(ctx, { warn: (...args) => warns.push(args) });
+
+  await probe.stop("session-rc1");
+  assert.deepEqual(stopped, ["session-rc1"], "rc.1 监听方必须真正收到并遍历 sessionIds");
+  assert.deepEqual(warns, [], "监听方不应因缺少 sessionIds 抛错");
 });
 
 test("makeActivityProbe.stop 对非 AggregateError 也吞掉", async () => {
