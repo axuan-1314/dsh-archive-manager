@@ -2,6 +2,22 @@
 
 本文件记录面向用户的版本变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.3.11] - 2027-01-01
+
+### 修复
+- 修复回收站「永久删除 / 清空回收站」后会话重新出现在 DSH 侧栏「未分组」的问题：永久删除优先调用宿主 `workspaceRegistry.deleteSession` 清理 header 索引、归档/置顶集合与工作区槽位，成功或宿主已不认识该会话后再删除回收站负载；`removedSessionIds` 随响应返回，前端逐个调用客户端会话列表的 `handleSessionRemoved` 并刷新列表；还原会话后刷新两次同步真值。
+- 永久删除/清空回收站前检查会话及其 `parentSession` 子会话是否仍被宿主加载：命中时返回 409 `session-live` 并保留回收站条目；宿主 `deleteSession` 拒绝时返回 409 `host-delete-failed` 并保留条目与负载；旧宿主没有 `deleteSession` 时回退到 `unarchiveSession` + `detachSession`。
+- 宿主 `deleteSession` 已成功但删除回收站负载失败时，错误回执仍携带 `removedSessionIds`，前端失败分支同步移除旧摘要并刷新会话列表。
+- 回收站条目按 `meta.json` 中的 `sessionId`（缺失或非法时回落 `trashedId`）调用宿主删除；宿主删除会连带清理仍存在的子会话/旁支日志，并在回执中返回全部 `removedSessionIds`。
+
+### 变更
+- `trash/purge`、`trash/empty` 响应增量新增 `removedSessionIds`，保留原有 `recordCleanup` / `recordCleanups` / `recordCleanupFailed` 字段；前端在面板挂载、移入回收站、批量移入与清理孤儿记录后刷新宿主会话列表。
+- 新增 `makeLiveProbe` 与 `readTrashedEntry`：分别用于检查宿主内存中仍加载的会话树、读取回收站条目对应的会话 ID。
+
+### 升级提示
+- 需要 DeepSeek Harness `>=0.3.0-0 <0.4.0 || >=0.4.0-0 <0.5.0-0`；升级后无需执行额外操作。
+- 仍被宿主加载（本次运行中打开或创建过）的会话在永久删除或清空回收站时会返回 409 `session-live` 并保留回收站条目，请关闭该会话或重启 DSH 后重试。
+
 ## [0.3.10] - 2027-01-01
 
 ### 变更

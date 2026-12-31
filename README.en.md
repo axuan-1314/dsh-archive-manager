@@ -11,7 +11,7 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 > [!NOTE]
 > This is an unofficial community plugin and is not affiliated with DeepSeek.
 
-- Current version: 0.3.10 (see [CHANGELOG.md](CHANGELOG.md))
+- Current version: 0.3.11 (see [CHANGELOG.md](CHANGELOG.md))
 - Requirements: DeepSeek Harness `>=0.3.0-0 <0.4.0 || >=0.4.0-0 <0.5.0-0`; Node.js `^22.19.0` or `>=24.0.0`
 - Release packages: [GitHub Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest)
 - License: MIT
@@ -42,9 +42,9 @@ A DeepSeek Harness archive management plugin: view and search archived sessions,
 ### Option 2: Release package installation
 
 1. Download from [Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest):
-   - `dsh-archive-manager-0.3.10.tgz`: install package containing the files required at runtime;
-   - `dsh-archive-manager-0.3.10.zip`: full source archive containing tests and documentation.
-2. In DSH **Plugins → Add Plugin**, select the install package `dsh-archive-manager-0.3.10.tgz` or enter its absolute path.
+   - `dsh-archive-manager-0.3.11.tgz`: install package containing the files required at runtime;
+   - `dsh-archive-manager-0.3.11.zip`: full source archive containing tests and documentation.
+2. In DSH **Plugins → Add Plugin**, select the install package `dsh-archive-manager-0.3.11.tgz` or enter its absolute path.
 
 After installation, an **Archive** entry appears in the left sidebar, and the main panel has two tabs: **Archive** and **Trash**.
 
