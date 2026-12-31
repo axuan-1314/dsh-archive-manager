@@ -455,6 +455,9 @@ window.__ModuleLoader__.load({
         // 409 session-active 会在 error.activity 里带活动明细，界面要显示「正在运行：turn」。
         // 不带上它，用户只能看到一句「现在不能删」，不知道该等什么。
         failure.activity = detail.activity;
+        // 永久删除/清空时宿主索引已清理但回收站负载删除失败：错误里携带已被宿主
+        // 删除的会话 ID，失败分支也要把它们从侧栏会话列表移除并刷新真值。
+        failure.removedSessionIds = detail.removedSessionIds;
         throw failure;
       }
       return body.value === undefined ? null : body.value;
@@ -759,27 +762,34 @@ window.__ModuleLoader__.load({
     const runtime = { ctx: null, workspacesSource: null };
 
     /**
+     * 从插件客户端 ctx 解析宿主服务：优先 ctx.get(name)，退化到同名属性。
+     * @param {any} ctx
+     * @param {string} name
+     * @returns {any}
+     */
+    function getHostService(ctx, name) {
+      try {
+        if (ctx !== null && typeof ctx === "object" && typeof ctx.get === "function") {
+          const service = ctx.get(name);
+          if (service !== null && service !== undefined) return service;
+        }
+      } catch { /* 试属性兜底 */ }
+      try {
+        if (ctx !== null && typeof ctx === "object" && ctx[name] !== undefined) return ctx[name];
+      } catch { /* ignore */ }
+      return null;
+    }
+
+    /**
      * 从插件客户端 ctx 解析工作区列表 store；取不到返回 null。
      * @param {any} ctx
      * @returns {{ getSnapshot: () => any, subscribe: (listener: () => void) => (() => void) | void } | null}
      */
     function resolveWorkspacesSource(ctx) {
       const candidates = [];
-      const getService = (name) => {
-        try {
-          if (ctx !== null && typeof ctx === "object" && typeof ctx.get === "function") {
-            const service = ctx.get(name);
-            if (service !== null && service !== undefined) return service;
-          }
-        } catch { /* 试属性兜底 */ }
-        try {
-          if (ctx !== null && typeof ctx === "object" && ctx[name] !== undefined) return ctx[name];
-        } catch { /* ignore */ }
-        return null;
-      };
-      const workspaces = getService("workspaces");
+      const workspaces = getHostService(ctx, "workspaces");
       if (workspaces !== null && workspaces.list !== undefined) candidates.push(workspaces.list);
-      const ui = getService("uiWorkspace");
+      const ui = getHostService(ctx, "uiWorkspace");
       if (ui !== null && ui.workspaces !== null && ui.workspaces !== undefined && ui.workspaces.list !== undefined) {
         candidates.push(ui.workspaces.list);
       }
@@ -791,6 +801,81 @@ window.__ModuleLoader__.load({
         }
       }
       return null;
+    }
+
+    /**
+     * 解析宿主客户端会话列表服务（ClientSessions，提供 refresh 与 handleSessionRemoved）。
+     * 旧宿主或测试环境没有该服务时返回 null，调用方静默跳过同步。
+     * @param {any} ctx
+     * @returns {{ refresh?: Function, handleSessionRemoved?: Function } | null}
+     */
+    function resolveSessionsSource(ctx) {
+      const service = getHostService(ctx, "sessions");
+      if (service === null || typeof service !== "object") return null;
+      if (typeof service.refresh !== "function" && typeof service.handleSessionRemoved !== "function") return null;
+      return service;
+    }
+
+    /**
+     * 刷新一次宿主会话列表（吞掉同步/异步异常，绝不阻断插件主流程）。
+     * @param {any} ctx
+     * @returns {Promise<void>}
+     */
+    async function refreshHostSessionsOnce(ctx) {
+      const service = resolveSessionsSource(ctx);
+      if (service === null || typeof service.refresh !== "function") return;
+      try {
+        const pending = service.refresh();
+        if (pending !== null && pending !== undefined && typeof pending.then === "function") await pending;
+      } catch { /* 刷新失败只影响侧栏及时性，不影响本插件的成功回执 */ }
+    }
+
+    /**
+     * 非阻塞刷新宿主会话列表一次（面板挂载、移入回收站、批量移入、清理孤儿后使用）。
+     * @param {any} ctx
+     * @returns {Promise<void>}
+     */
+    function refreshHostSessions(ctx) {
+      return refreshHostSessionsOnce(ctx);
+    }
+
+    /**
+     * 永久删除/清空成功后同步宿主会话列表：先对每个被删 id 调 handleSessionRemoved
+     * 做确定性移除（在途旧 refresh 会把这些 remove mutation 应用到旧基线，不会把
+     * 已删会话带回来），再刷新一次与服务端真值对账。
+     * @param {any} ctx
+     * @param {string[]} sessionIds
+     * @returns {Promise<void>}
+     */
+    async function syncSessionsAfterRemoval(ctx, sessionIds) {
+      const service = resolveSessionsSource(ctx);
+      if (service === null) return;
+      const ids = Array.isArray(sessionIds) ? sessionIds : [];
+      const seen = new Set();
+      if (typeof service.handleSessionRemoved === "function") {
+        for (const raw of ids) {
+          if (typeof raw !== "string" || raw.length === 0 || seen.has(raw)) continue;
+          seen.add(raw);
+          try {
+            service.handleSessionRemoved(raw);
+          } catch { /* 单条移除失败交给后面的 refresh 对账 */ }
+        }
+      }
+      await refreshHostSessionsOnce(ctx);
+    }
+
+    /**
+     * 回收站还原成功后同步宿主会话列表：还原让会话重新出现在 session.list 里，
+     * 需要 refresh 把基线补回来；连刷两次确保第一次若复用的是还原前已发出的
+     * 在途请求，第二次一定能拿到还原后的新基线。
+     * @param {any} ctx
+     * @returns {Promise<void>}
+     */
+    async function syncSessionsAfterRestore(ctx) {
+      const service = resolveSessionsSource(ctx);
+      if (service === null || typeof service.refresh !== "function") return;
+      await refreshHostSessionsOnce(ctx);
+      await refreshHostSessionsOnce(ctx);
     }
 
     /**
@@ -1136,6 +1221,12 @@ window.__ModuleLoader__.load({
       // 这里的 isBusy 是防御性冗余：万一将来有不在确认条内的写操作，也能暂停自动刷新。
       const refreshBlocked = confirm !== null || isBusy;
 
+      // 面板挂载时同步一次宿主会话列表：顺带清掉旧版本遗留的侧栏幽灵行
+      // （宿主会话列表服务缺失时 refreshHostSessions 内部静默跳过）。
+      useEffect(() => {
+        refreshHostSessions(runtime.ctx);
+      }, []);
+
       useEffect(() => {
         // apply 时服务可能还没就绪（bundle 顺序不定）：组件挂载时再解析一次
         if (runtime.workspacesSource === null && runtime.ctx !== null) {
@@ -1260,6 +1351,8 @@ window.__ModuleLoader__.load({
         }
         if (!aliveRef.current) return;
         if (expandedId === item.sessionId) setExpandedId(null);
+        // 日志已从 sessions/ 移走：刷新宿主会话列表，避免归档视图/侧栏继续显示旧摘要
+        refreshHostSessions(runtime.ctx);
         // 软删后该行会从归档列表消失、只在回收站 tab 里管理（归档集合里的 id
         // 继续保留供还原，永久删除时由后端自动摘掉归档记录与工作区槽位）。
         // 这里把去哪儿找说清，免得用户以为没删掉。
@@ -1278,6 +1371,8 @@ window.__ModuleLoader__.load({
         }
         if (!aliveRef.current) return;
         if (expandedTrashId === entry.trashedId) setExpandedTrashId(null); // 条目离开回收站，详情一并收起
+        // 日志回到 sessions/：连刷两次宿主会话列表，把还原后的会话重新带回侧栏列表
+        syncSessionsAfterRestore(runtime.ctx);
         // 半成功契约：文件已经搬回原位置，但重新归档失败（archiveError 非 null）。
         // 不能报「还原失败」（文件确实回来了），也不能假装完全成功：关面板、刷新真值，
         // 并用 toast 说清现状与下一步（到 DSH 侧栏重新归档）。
@@ -1301,13 +1396,28 @@ window.__ModuleLoader__.load({
         try {
           value = await callApi("trash/purge", { trashedId: entry.trashedId });
         } catch (error) {
+          if (aliveRef.current && error && Array.isArray(error.removedSessionIds) && error.removedSessionIds.length > 0) {
+            // 宿主删除已成功但回收站负载删除失败（条目仍保留）：会话列表必须同步移除，
+            // 否则宿主要求的槽位/归档标记已清、客户端旧摘要还在，它会重新落进「未分组」。
+            syncSessionsAfterRemoval(runtime.ctx, error.removedSessionIds);
+          }
           if (!aliveRef.current) return;
+          if (error && error.code === "session-live") {
+            setConfirmError("永久删除失败：该会话仍被宿主加载（本次运行中打开或创建过），回收站条目已保留。请关闭该会话或重启 DSH 后重试。");
+            return;
+          }
           setConfirmError("永久删除失败：" + describeError(error));
           return;
         }
         if (!aliveRef.current) return;
         if (expandedTrashId === entry.trashedId) setExpandedTrashId(null); // 条目已永久删除，详情一并收起
         const data = value !== null && typeof value === "object" ? value : {};
+        // 宿主会话列表里可能还留着已删会话的旧摘要：先确定性移除（含宿主返回的
+        // 子会话 id），再刷新一次与真值对账，避免它落进侧栏「未分组」。
+        const removedSessionIds = Array.isArray(data.removedSessionIds) && data.removedSessionIds.length > 0
+          ? data.removedSessionIds
+          : [typeof entry.sessionId === "string" && entry.sessionId.length > 0 ? entry.sessionId : entry.trashedId];
+        syncSessionsAfterRemoval(runtime.ctx, removedSessionIds);
         const cleanup = data.recordCleanup !== null && typeof data.recordCleanup === "object" ? data.recordCleanup : null;
         const cleanupError = cleanup !== null && cleanup.error !== null && typeof cleanup.error === "object"
           ? cleanup.error
@@ -1347,6 +1457,9 @@ window.__ModuleLoader__.load({
         const cleanupFailed = Array.isArray(value && value.recordCleanupFailed) ? value.recordCleanupFailed : [];
         const recordsCleaned = cleanups.filter((entry) => entry !== null && typeof entry === "object"
           && entry.archiveRemoved === true).length;
+        // 清空可能删掉了多条会话（含部分成功与记录摘除失败分支）：同步宿主会话列表
+        const removedSessionIds = Array.isArray(value && value.removedSessionIds) ? value.removedSessionIds : [];
+        syncSessionsAfterRemoval(runtime.ctx, removedSessionIds);
         if (failed.length > 0) {
           setConfirm(null);
           setEmptyWord("");
@@ -1407,6 +1520,8 @@ window.__ModuleLoader__.load({
         const removed = Array.isArray(data.removed) ? data.removed : [];
         const skipped = Array.isArray(data.skipped) ? data.skipped : [];
         const failed = Array.isArray(data.failed) ? data.failed : [];
+        // 摘掉缺日志记录后，侧栏里可能还剩旧摘要（尤其是历史幽灵行）：刷新一次对账
+        refreshHostSessions(runtime.ctx);
         if (removed.length === 0 && skipped.length === 0 && failed.length === 0) {
           finishOk("当前没有日志缺失的记录，归档集合与工作区槽位都没有改动");
           return;
@@ -1490,6 +1605,8 @@ window.__ModuleLoader__.load({
           problems.push(noLogSkips.length + " 条磁盘上没有日志，已跳过（请点右上角「清理孤儿记录」一次清掉）");
         }
 
+        // 日志已从 sessions/ 移走：刷新宿主会话列表，避免侧栏继续显示旧摘要
+        refreshHostSessions(runtime.ctx);
         reloadAll(); // 无论成败都重拉：盘上事实已经变了
 
         if (problems.length === 0) {
@@ -2354,6 +2471,10 @@ window.__ModuleLoader__.load({
       trashRestoreSuccessText: trashRestoreSuccessText,
       workspaceSnapshotSignature: workspaceSnapshotSignature,
       resolveWorkspacesSource: resolveWorkspacesSource,
+      resolveSessionsSource: resolveSessionsSource,
+      refreshHostSessions: refreshHostSessions,
+      syncSessionsAfterRemoval: syncSessionsAfterRemoval,
+      syncSessionsAfterRestore: syncSessionsAfterRestore,
       // 详情缓存 / 在途请求 controller 工厂（不依赖 React，行为测试可直接调用）
       createDetailController: createDetailController,
     });

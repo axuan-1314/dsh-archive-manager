@@ -4,7 +4,7 @@
 // 用假 registry 模拟 workspaceRegistry，因为真实 registry 需要整个宿主内核；
 // 契约上只需它有 archiveSession/unarchiveSession 两个方法。
 import assert from "node:assert/strict";
-import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { API_PREFIX, makeRoutes } from "../lib/api.js";
@@ -41,6 +41,8 @@ const isRestoringPath = (path) => /\.restoring-[0-9a-f-]{36}$/i.test(String(path
  *   withoutRegistry?: boolean,
  *   archiveSessionError?: Error,
  *   activity?: ReturnType<typeof stubActivity> | null,
+ *   hostDelete?: boolean | ((sessionId: string) => Promise<string[]>),
+ *   live?: { liveMembers: (sessionId: string) => Promise<string[]> } | null,
  * }} [opts]
  *   archiveSessionError 给定时假 registry 的 archiveSession 抛该错误，
  *   用来验证 trash/restore 的部分成功回执（archiveError）。
@@ -60,6 +62,28 @@ function harness(home, opts = {}) {
           calls.push(["unarchiveSession", sessionId]);
           archived.delete(sessionId);
         },
+        // 仅在显式要求「宿主支持 deleteSession」时挂上；默认假 registry 模拟旧宿主，
+        // 让既有回退路径测试继续覆盖 unarchiveSession + detachSession。
+        ...(opts.hostDelete === undefined || opts.hostDelete === false
+          ? {}
+          : {
+              async deleteSession(sessionId) {
+                calls.push(["deleteSession", sessionId]);
+                if (typeof opts.hostDelete === "function") return await opts.hostDelete(sessionId);
+                // 与宿主 forgetDeletedSessions 同语义：摘归档/置顶/工作区槽位
+                const path = join(home, "storages", "workspace.json");
+                const raw = JSON.parse(await readFile(path, "utf8"));
+                raw.global.archivedSessionIds = (raw.global.archivedSessionIds ?? []).filter((id) => id !== sessionId);
+                raw.global.pinnedSessionIds = (raw.global.pinnedSessionIds ?? []).filter((id) => id !== sessionId);
+                for (const record of Object.values(raw.tables?.workspaces ?? {})) {
+                  if (Array.isArray(record.sessionIds)) {
+                    record.sessionIds = record.sessionIds.filter((id) => id !== sessionId);
+                  }
+                }
+                await writeFile(path, JSON.stringify(raw, null, 2), "utf8");
+                return [sessionId];
+              },
+            }),
         // 宿主 WorkspaceRegistry.get(workspaceId) → entity（含 detachSession）
         get(workspaceId) {
           calls.push(["get", workspaceId]);
@@ -88,7 +112,7 @@ function harness(home, opts = {}) {
   // activity 默认给一个「无活动」的桩：真实 index.js 总是注入它（或 null），
   // 测试里默认不该走降级分支，否则每条 trash 用例都会多一条 warn。
   const activity = opts.activity === undefined ? stubActivity() : opts.activity;
-  const routes = makeRoutes({ home, log, registry, activity });
+  const routes = makeRoutes({ home, log, registry, activity, live: opts.live ?? null });
   const byPath = new Map(routes.map((route) => [route.path, route]));
 
   /**
@@ -868,6 +892,153 @@ test("trash/purge 对不在回收站的会话返回 404（不删原日志）", a
   }
 });
 
+test("trash/purge 优先走宿主 deleteSession：不再手动解归档/摘槽位，并返回 removedSessionIds", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const { post, calls } = harness(home, { archived: ["session-a"], hostDelete: true });
+    await post("trash", { sessionId: "session-a" });
+    const { status, body } = await post("trash/purge", { trashedId: "session-a" });
+
+    assert.equal(status, 200);
+    assert.deepEqual(body.value.removedSessionIds, ["session-a"]);
+    assert.deepEqual(body.value.recordCleanup, {
+      archiveRemoved: true,
+      slotsDetached: ["ws-a"],
+      error: null,
+    });
+    assert.deepEqual(calls.filter((c) => c[0] === "deleteSession"), [["deleteSession", "session-a"]]);
+    assert.equal(calls.some((c) => c[0] === "unarchiveSession" || c[0] === "detachSession"), false);
+    const raw = JSON.parse(await readFile(join(home, "storages", "workspace.json"), "utf8"));
+    assert.equal(raw.global.archivedSessionIds.includes("session-a"), false);
+    assert.equal(raw.global.pinnedSessionIds.includes("session-a"), false);
+    assert.equal(raw.tables.workspaces["ws-a"].sessionIds.includes("session-a"), false);
+    assert.equal(await stat(join(trashRoot(home), "session-a")).then(() => true, () => false), false);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/purge 把宿主 deleteSession 返回的子孙会话一并放进 removedSessionIds", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const { post } = harness(home, {
+      archived: ["session-a"],
+      hostDelete: async () => ["session-a", "session-a-child"],
+    });
+    await post("trash", { sessionId: "session-a" });
+    const { status, body } = await post("trash/purge", { trashedId: "session-a" });
+
+    assert.equal(status, 200);
+    assert.deepEqual(body.value.removedSessionIds, ["session-a", "session-a-child"]);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/purge 宿主不认识该会话时仍删负载，并回落清理归档记录与工作区槽位", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const { post, calls } = harness(home, {
+      archived: ["session-a"],
+      hostDelete: async (sessionId) => {
+        const error = new Error(`cannot delete session '${sessionId}': live sessions and session persistence hold no such session`);
+        error.name = "WorkspaceUnknownSessionError";
+        throw error;
+      },
+    });
+    await post("trash", { sessionId: "session-a" });
+    const { status, body } = await post("trash/purge", { trashedId: "session-a" });
+
+    assert.equal(status, 200);
+    assert.deepEqual(body.value.removedSessionIds, ["session-a"]);
+    assert.deepEqual(body.value.recordCleanup, {
+      archiveRemoved: true,
+      slotsDetached: ["ws-a"],
+      error: null,
+    });
+    assert.deepEqual(calls.filter((c) => c[0] === "unarchiveSession"), [["unarchiveSession", "session-a"]]);
+    assert.deepEqual(calls.filter((c) => c[0] === "detachSession"), [["detachSession", "session-a"]]);
+    assert.equal(await stat(join(trashRoot(home), "session-a")).then(() => true, () => false), false);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/purge 宿主拒绝删除时保留回收站条目并返回 409 host-delete-failed", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const hostError = new Error("cannot delete session 'session-a': releasing session(s) session-a did not finish");
+    hostError.name = "WorkspaceSessionDeleteFailedError";
+    const { post, logs } = harness(home, {
+      archived: ["session-a"],
+      hostDelete: async () => { throw hostError; },
+    });
+    await post("trash", { sessionId: "session-a" });
+    const { status, body } = await post("trash/purge", { trashedId: "session-a" });
+
+    assert.equal(status, 409);
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, "host-delete-failed");
+    assertNoHomeLeak({ body }, home, "host-delete-failed");
+    // 负载与条目必须原样保留，宿主侧索引也未被插件手动改写
+    assert.equal(await stat(join(trashRoot(home), "session-a", "session")).then(() => true, () => false), true);
+    const raw = JSON.parse(await readFile(join(home, "storages", "workspace.json"), "utf8"));
+    assert.equal(raw.global.archivedSessionIds.includes("session-a"), true);
+    assert.equal(raw.tables.workspaces["ws-a"].sessionIds.includes("session-a"), true);
+    assert.equal(logs.some((entry) => entry[0] === "error" && entry[2] === hostError), true);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/purge 对仍被宿主加载的会话返回 409 session-live，且不调用宿主删除、保留回收站条目", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    let liveIds = [];
+    const { post, calls } = harness(home, {
+      archived: ["session-a"],
+      hostDelete: true,
+      live: { liveMembers: async () => liveIds },
+    });
+    await post("trash", { sessionId: "session-a" });
+    liveIds = ["session-a"];
+    const { status, body } = await post("trash/purge", { trashedId: "session-a" });
+
+    assert.equal(status, 409);
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, "session-live");
+    assert.deepEqual(calls.filter((c) => c[0] === "deleteSession"), []);
+    assert.equal(await stat(join(trashRoot(home), "session-a", "session")).then(() => true, () => false), true);
+    const raw = JSON.parse(await readFile(join(home, "storages", "workspace.json"), "utf8"));
+    assert.equal(raw.global.archivedSessionIds.includes("session-a"), true);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/purge 用 meta.json 的 sessionId 调宿主删除（trashedId 只是目录名）", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const { post, calls } = harness(home, { archived: ["session-a"], hostDelete: true });
+    await post("trash", { sessionId: "session-a" });
+    await rename(join(trashRoot(home), "session-a"), join(trashRoot(home), "renamed-entry"));
+    const { status, body } = await post("trash/purge", { trashedId: "renamed-entry" });
+
+    assert.equal(status, 200);
+    assert.deepEqual(calls.filter((c) => c[0] === "deleteSession"), [["deleteSession", "session-a"]]);
+    assert.deepEqual(body.value.removedSessionIds, ["session-a"]);
+    assert.equal(await stat(join(trashRoot(home), "renamed-entry")).then(() => true, () => false), false);
+  } finally {
+    await dropHome(home);
+  }
+});
+
 test("trash/empty 没有 confirm:true 时拒绝（400 confirm-required）", async () => {
   const home = await makeHome();
   try {
@@ -978,6 +1149,125 @@ test("trash/empty 单条 purge 抛非 PluginError 时：HTTP 200、failed 回公
     assert.equal(errorLogs[0][2].code, "EPERM");
     // 失败的条目还在回收站，成功的已删
     assert.equal(await stat(join(trashRoot(home), "session-a")).then(() => true, () => false), true);
+    assert.equal(await stat(join(trashRoot(home), "session-b")).then(() => true, () => false), false);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/purge 宿主删除成功但删除回收站负载失败时：条目保留，错误回执带 removedSessionIds", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const { post } = harness(home, { archived: ["session-a"], hostDelete: true });
+    await post("trash", { sessionId: "session-a" });
+
+    const originalError = Object.assign(new Error("simulated purge EPERM"), { code: "EPERM" });
+    await withFsPatches({
+      rm: (realRm) => async (path, options) => {
+        if (pathTail(path, 3) === "archive-manager/trash/session-a") throw originalError;
+        return await realRm(path, options);
+      },
+    }, async () => {
+      const { status, body } = await post("trash/purge", { trashedId: "session-a" });
+      assert.equal(status, 500);
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "internal");
+      assert.deepEqual(body.error.removedSessionIds, ["session-a"]);
+      assertNoHomeLeak({ body }, home, "purge-rm-failed");
+    });
+
+    // 回收站条目保留，但宿主侧索引已经清理
+    assert.equal(await stat(join(trashRoot(home), "session-a", "session")).then(() => true, () => false), true);
+    const raw = JSON.parse(await readFile(join(home, "storages", "workspace.json"), "utf8"));
+    assert.equal(raw.global.archivedSessionIds.includes("session-a"), false);
+    assert.equal(raw.tables.workspaces["ws-a"].sessionIds.includes("session-a"), false);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/empty 宿主删除成功但某条负载删除失败时：该条仍在 failed，removedSessionIds 仍包含它", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const { post } = harness(home, { archived: ["session-a", "session-b"], hostDelete: true });
+    await post("trash", { sessionId: "session-a" });
+    await post("trash", { sessionId: "session-b" });
+
+    const originalError = Object.assign(new Error("simulated purge EPERM"), { code: "EPERM" });
+    await withFsPatches({
+      rm: (realRm) => async (path, options) => {
+        if (pathTail(path, 3) === "archive-manager/trash/session-a") throw originalError;
+        return await realRm(path, options);
+      },
+    }, async () => {
+      const { status, body } = await post("trash/empty", { confirm: true });
+      assert.equal(status, 200);
+      assert.equal(body.value.deleted, 1);
+      assert.equal(body.value.failed.length, 1);
+      assert.equal(body.value.failed[0].trashedId, "session-a");
+      assert.deepEqual([...body.value.removedSessionIds].sort(), ["session-a", "session-b"]);
+      assert.equal(body.value.recordCleanups.length, 1);
+      assert.equal(body.value.recordCleanups[0].trashedId, "session-b");
+    });
+    assert.equal(await stat(join(trashRoot(home), "session-a", "session")).then(() => true, () => false), true);
+    assert.equal(await stat(join(trashRoot(home), "session-b")).then(() => true, () => false), false);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/empty 走宿主 deleteSession 并累积 removedSessionIds", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const { post, calls } = harness(home, { archived: ["session-a", "session-b"], hostDelete: true });
+    await post("trash", { sessionId: "session-a" });
+    await post("trash", { sessionId: "session-b" });
+    const { status, body } = await post("trash/empty", { confirm: true });
+
+    assert.equal(status, 200);
+    assert.equal(body.value.deleted, 2);
+    assert.deepEqual(body.value.failed, []);
+    assert.deepEqual([...body.value.removedSessionIds].sort(), ["session-a", "session-b"]);
+    assert.equal(body.value.recordCleanups.length, 2);
+    assert.deepEqual(body.value.recordCleanups.map((entry) => entry.archiveRemoved), [true, true]);
+    assert.deepEqual(body.value.recordCleanupFailed, []);
+    assert.deepEqual(calls.filter((c) => c[0] === "deleteSession").map((c) => c[1]).sort(), ["session-a", "session-b"]);
+    assert.equal(calls.some((c) => c[0] === "unarchiveSession" || c[0] === "detachSession"), false);
+    assert.deepEqual((await post("trash/list")).body.value.entries, []);
+  } finally {
+    await dropHome(home);
+  }
+});
+
+test("trash/empty 宿主拒绝某一条时保留该条目、其余继续，并只把成功项放进 removedSessionIds", async () => {
+  const home = await makeHome();
+  try {
+    await seed(home);
+    const refusal = new Error("cannot delete session 'session-a': still held");
+    refusal.name = "WorkspaceSessionDeleteFailedError";
+    const { post } = harness(home, {
+      archived: ["session-a", "session-b"],
+      hostDelete: async (sessionId) => {
+        if (sessionId === "session-a") throw refusal;
+        return [sessionId];
+      },
+    });
+    await post("trash", { sessionId: "session-a" });
+    await post("trash", { sessionId: "session-b" });
+    const { status, body } = await post("trash/empty", { confirm: true });
+
+    assert.equal(status, 200);
+    assert.equal(body.value.deleted, 1);
+    assert.deepEqual(body.value.removedSessionIds, ["session-b"]);
+    assert.equal(body.value.failed.length, 1);
+    assert.equal(body.value.failed[0].trashedId, "session-a");
+    assert.equal(body.value.failed[0].code, "host-delete-failed");
+    assert.equal(body.value.recordCleanups.length, 1);
+    assert.equal(body.value.recordCleanups[0].trashedId, "session-b");
+    assert.equal(await stat(join(trashRoot(home), "session-a", "session")).then(() => true, () => false), true);
     assert.equal(await stat(join(trashRoot(home), "session-b")).then(() => true, () => false), false);
   } finally {
     await dropHome(home);

@@ -61,7 +61,8 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 ### 移入回收站
 
 - 单条移入：会话日志目录整体移动到 `<DSH_HOME>/archive-manager/trash/<sessionId>/session/`，并写入 `meta.json`。
-- 软删不写归档集合与工作区槽位：会话日志移入回收站后，该归档记录从归档列表隐藏，只在回收站页签显示一份（避免已删除的会话重新出现在工作区列表）；在回收站永久删除或清空后自动摘除归档记录与工作区槽位。
+- 软删不写归档集合与工作区槽位：会话日志移入回收站后，该归档记录从归档列表隐藏，只在回收站页签显示一份（避免已删除的会话重新出现在工作区列表）；在回收站永久删除或清空后，通过宿主 `workspaceRegistry.deleteSession` 清理 header 索引、归档/置顶集合与工作区槽位，并同步刷新 DSH 会话列表（不会在侧栏「未分组」重新出现）；旧宿主没有 `deleteSession` 时回退到摘除归档集合与工作区槽位。
+- 永久删除与清空回收站：仍被宿主加载（含 `parentSession` 子会话）的会话会返回 409 `session-live`，不删除日志且保留回收站条目；请关闭该会话或重启 DSH 后重试。
 - 正在运行的会话：默认拒绝移动并在确认面板中显示当前活动（turn、job、reminder 等）；勾选「先停止该会话正在进行的活动」后先请求宿主停止活动，再移动文件。
 - 批量移入：需要输入确认词「全部移入」；处理范围由服务端按当前查询重算，不受列表显示条数限制；勾选「先停止这些会话正在进行的活动」时先停止再移动，否则跳过正在运行的会话，并逐条报告跳过与失败原因。
 
@@ -70,8 +71,8 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 - 顶部提供搜索框，按标题、目录、会话 ID 过滤已加载条目，计数显示「匹配 M 条 · 共 N 条 · 占用 X」；无匹配时显示空态，清空回收站仍作用于全部条目并在确认文案中说明不受搜索影响。
 - 列出回收站条目，包括标题、目录、大小、删除时间、「原归档」标记与「元数据损坏」标记；点击行或按 Enter/Space 展开首条用户消息与事件数。
 - 「还原」把会话目录移回原位置；删除前处于归档状态时恢复归档状态，若文件已还原但恢复归档状态失败会如实提示（会话文件已回到原位置，可在 DSH 侧栏重新归档）。元数据损坏的条目禁用「还原」。
-- 「永久删除」只删除回收站内的该条目，不可恢复，并自动摘除对应归档记录与工作区槽位。
-- 「清空回收站」逐条永久删除全部条目，需要输入确认词「清空」，部分失败时会报告失败条目并同步摘除对应记录。
+- 「永久删除」不可恢复：先经宿主 `workspaceRegistry.deleteSession` 清理 header 索引、归档/置顶记录与工作区槽位（连带清理宿主侧仍存在的子会话/旁支日志），成功后再删除回收站内的该条目，并同步刷新 DSH 会话列表；宿主拒绝或会话仍被加载（409 `host-delete-failed` / `session-live`）时保留回收站条目。
+- 「清空回收站」逐条按上述流程永久删除全部条目，需要输入确认词「清空」，部分失败时会报告失败条目并保留未删除的条目；同步刷新 DSH 会话列表。
 
 ### 清理孤儿记录
 
@@ -85,9 +86,9 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 ## 数据与安全边界
 
 - 只读来源：`<DSH_HOME>/storages/workspace.json`（归档集合、置顶集合、工作区记录）、`<DSH_HOME>/storages/session_projcache/sessions/<sessionId>.json`（标题、工作目录、创建时间）与 `<DSH_HOME>/sessions/<项目目录键>/<sessionId>/session.v4.jsonl.zstd`（会话日志）。
-- 唯一可写位置：`<DSH_HOME>/archive-manager/`。永久删除只作用于回收站目录内，原始日志只通过目录移动移入回收站。
+- 插件自身唯一可写位置：`<DSH_HOME>/archive-manager/`。原始日志只通过目录移动移入回收站；永久删除通过宿主 `workspaceRegistry.deleteSession` 清理宿主索引与仍存在的子会话/旁支日志，再删除回收站负载（旧宿主回退到摘除归档记录与工作区槽位）。
 - `hasLog` 严格表示日志文件 `session.v4.jsonl.zstd` 存在，`hasDir` 表示会话目录存在；只有空目录没有日志文件的会话显示为「日志缺失」并进入孤儿清理目标。
-- 归档状态的修改通过宿主 `workspaceRegistry` 完成；恢复、回收站还原与清理孤儿记录需要该服务，缺失时返回 `no-registry`。`restore` 还会校验日志文件存在，盘上无日志的 ID 返回 409 `no-log` 并提示改用清理孤儿记录。软删对 `workspaceRegistry` 零依赖。
+- 归档状态的修改通过宿主 `workspaceRegistry` 完成；恢复、回收站还原与清理孤儿记录需要该服务，缺失时返回 `no-registry`。`restore` 还会校验日志文件存在，盘上无日志的 ID 返回 409 `no-log` 并提示改用清理孤儿记录。软删对 `workspaceRegistry` 零依赖；永久删除优先使用宿主的 `deleteSession`（特性探测），旧宿主没有该方法时回退到 `unarchiveSession` + `detachSession`，registry 缺失时仍会删除回收站负载并在 `recordCleanup.error` 中回报。
 - 软删使用不带 `recursive` 的原子 `mkdir` 占用回收站条目，同一会话并发软删只有一方成功；还原校验 `meta.relPath` 不越出 `sessions/` 真实根目录并拒绝经根内目录链接穿透；跨盘（EXDEV）使用唯一临时目录复制、校验后原子发布，失败只清理本次临时路径。
 - `detail` 支持互斥的 `{ sessionId }` 与 `{ trashedId }`；`{ trashedId }` 只读插件回收站内的负载，缺失时返回软错误 `session log not found on disk`。
 - 会话 ID 只允许 `[A-Za-z0-9_-]{1,128}`；回收站路径经过 `assertInsideTrash` 校验。
@@ -127,11 +128,13 @@ node scripts/diagnose-readonly.mjs   # 对比只读调用前后的文件变化
 
 ## 已知限制
 
-- 恢复、回收站还原与清理孤儿记录依赖宿主 `workspaceRegistry`；没有该服务时返回 500 `no-registry`。日志缺失的归档记录不能恢复（服务端返回 409 `no-log`），请使用「清理孤儿记录」处理。
+- 恢复、回收站还原、清理孤儿记录与永久删除的宿主索引清理依赖宿主 `workspaceRegistry`；恢复/还原/清理孤儿在缺失时返回 500 `no-registry`，永久删除仍会删除回收站负载并在 `recordCleanup.error` 回报 `no-registry`。日志缺失的归档记录不能恢复（服务端返回 409 `no-log`），请使用「清理孤儿记录」处理。
+- live 检查依赖宿主 `sessions` 服务（存在带 `parentSession` 的活体会话时还会读取 `sessionPersistence` 的 header）；这些服务不可用时跳过检查并继续，此时无法阻止仍被宿主加载的会话被永久删除或清空回收站。
 - 会话日志是不透明格式：列表只读文件元数据；详情只读取前 64 KB 解帧，前缀中没有首条用户消息时回落全量读取；不做全文索引，也不修改日志。
 - 前缀读取时事件数只是下界，接口返回 `eventCountExact: false`。
 - `createdAt` 在缺少 projcache 字段时取日志文件的 `birthtimeMs`；文件系统不记录创建时间时为空。
 - 活动检查依赖宿主的 `workspace/session-activity` 事件；ctx 没有 events 能力时探针不可用，软删记录警告后继续，此时无法判断会话是否正在运行。
+- 永久删除通过宿主 `deleteSession` 时会连带删除该会话仍存在的子会话/旁支日志，并把这些会话 ID 一并放进 `removedSessionIds`。
 - 降级路径（无 `connection` 服务）依赖宿主的 `connection.requestRejection`；宿主没有该方法时记录一次警告，端点仍可访问。
 - 归档列表默认最多返回 200 条（接口 `limit` 上限 500），可用搜索缩小范围；批量移入的目标集合不受该限制。
 - 回收站不会自动过期，需要手动还原或永久删除。

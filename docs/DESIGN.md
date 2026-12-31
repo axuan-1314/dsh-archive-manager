@@ -102,8 +102,8 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
 
 ### 永久删除与清空
 
-- `trash/purge`：校验条目路径位于回收站内且不是回收站根，统计字节数后 `fs.rm` 删除回收站条目；随后经 `workspaceRegistry` 摘除归档记录与工作区槽位，回报 `recordCleanup: { archiveRemoved, slotsDetached, error }`（registry 缺失或失败不阻塞删除，错误如实回报）。
-- `trash/empty`：必须带 `confirm: true`；逐条调用 `purgeTrashed` 并在负载删除后摘除归档记录与槽位，单条失败不中断；原始异常写入宿主 error 日志，失败条目经 `toPublicError` 返回 `{ trashedId, code, message }`；同步回报 `recordCleanups[]` 与 `recordCleanupFailed[]`。
+- `trash/purge`：先校验条目路径位于回收站内且不是回收站根，并从 `meta.json` 读取 `sessionId`（缺失或非法时回落 `trashedId`）；再检查该会话及 `parentSession` 子孙是否仍被宿主加载（live 时返回 409 `session-live`，不删任何东西）。冷会话优先调用宿主 `workspaceRegistry.deleteSession(sessionId)`：宿主负责停止/加锁、删除剩余历史（含子会话/旁支）、移除 header 索引、归档/置顶集合与工作区槽位；宿主返回 `WorkspaceUnknownSessionError` 时继续走回退清理，其它拒绝错误返回 409 `host-delete-failed` 并保留回收站条目。宿主调用成功（或旧宿主没有该方法 / 返回 unknown）后才统计字节数并 `fs.rm` 删除回收站条目。成功响应保留 `recordCleanup: { archiveRemoved, slotsDetached, error }` 兼容字段（宿主路径按删除前记录的归档/槽位引用填值），并增量返回 `removedSessionIds`（宿主路径为返回的 root + 子孙；回退路径为 `[sessionId]`）。若宿主删除已成功但 `fs.rm` 回收站负载失败，条目仍保留，错误响应 `error.removedSessionIds` 会携带已被宿主删除的 ID，前端据此移除旧摘要并刷新会话列表。旧宿主没有 `deleteSession` 时回退到删除负载后 `unarchiveSession` + `detachSession`；registry 缺失时仍删文件并在 `recordCleanup.error` 回报 `no-registry`。
+- `trash/empty`：必须带 `confirm: true`；逐条先执行 live 检查与宿主删除（失败条目保留在回收站并归入 `failed`，不删负载），成功后 `purgeTrashed`；单条失败不中断；原始异常写入宿主 error 日志，失败条目经 `toPublicError` 返回 `{ trashedId, code, message }`；同步回报 `recordCleanups[]`、`recordCleanupFailed[]` 与累积去重的 `removedSessionIds[]`。
 
 ### 清理孤儿记录（`orphans/remove`）
 
@@ -141,8 +141,8 @@ dsh-archive-manager 是 DeepSeek Harness 的双半插件：
 | `trash/list` | `{}` | `{ entries: TrashEntry[], totalBytes: number }` |
 | `trash/all` | `{ confirm: true, query?: string, stopActivity?: boolean }` | `{ requested: number, trashed: number, bytes: number, skipped: Array<{ sessionId: string, reason: "session-active" \| "no-log", activity?: unknown[] }>, failed: Array<{ sessionId: string, code: string, message: string }> }` |
 | `trash/restore` | `{ trashedId: string }` | `{ sessionId: string, archivedSessionIds: string[], wasArchived: boolean, archiveError: { code: string, message: string } \| null }` |
-| `trash/purge` | `{ trashedId: string }` | `{ deleted: true, bytes: number, recordCleanup: { archiveRemoved: boolean, slotsDetached: string[], error: { code: string, message: string } \| null } }` |
-| `trash/empty` | `{ confirm: true }` | `{ deleted: number, bytes: number, failed: Array<{ trashedId: string, code: string, message: string }>, recordCleanups: object[], recordCleanupFailed: object[] }` |
+| `trash/purge` | `{ trashedId: string }` | `{ deleted: true, bytes: number, recordCleanup: { archiveRemoved: boolean, slotsDetached: string[], error: { code: string, message: string } \| null }, removedSessionIds: string[] }` |
+| `trash/empty` | `{ confirm: true }` | `{ deleted: number, bytes: number, failed: Array<{ trashedId: string, code: string, message: string }>, recordCleanups: object[], recordCleanupFailed: object[], removedSessionIds: string[] }` |
 | `stats` | `{}` | `{ archived: number, trashed: number, trashBytes: number, totalSessions: number, workspaces: number }` |
 
 ```ts
@@ -187,10 +187,12 @@ interface TrashEntry {
 | `trash-exists` | 409 | 回收站中已存在同名条目（原子 `mkdir` 抢占失败）。 |
 | `target-exists` | 409 | 还原目标位置已存在目录。 |
 | `session-active` | 409 | 会话有正在进行的活动，错误对象附带 `activity` 数组。 |
+| `session-live` | 409 | 会话（含 `parentSession` 子孙）仍被宿主加载，永久删除/清空回收站拒绝，回收站条目与日志不变。 |
+| `host-delete-failed` | 409 | 宿主 `workspaceRegistry.deleteSession` 拒绝删除（仍被占用、停止超时、受限子会话等）；回收站条目保留，宿主可能已删除部分子会话日志。 |
 | `no-log` | 409 | `restore` 的目标在盘上没有日志文件（含只有空目录），应改用 `orphans/remove` 清理记录。 |
 | `no-registry`、`no-sessions`、`no-state`、`bad-state`、`trash-corrupt`、`no-workspace`、`copy-mismatch`、`internal` | 500 | 服务端状态或宿主能力缺失；公开错误消息不含内部绝对路径或原始 fs 细节，原始错误通过 `cause` 写入宿主日志。 |
 
-错误响应只转发 `EXTRA_ERROR_FIELDS` 白名单中的附加字段（当前为 `activity`），普通异常仅返回 `internal error (details in the host log)`。
+错误响应只转发 `EXTRA_ERROR_FIELDS` 白名单中的附加字段（当前为 `activity`、`removedSessionIds`），普通异常仅返回 `internal error (details in the host log)`。
 
 ## 挂载与鉴权
 
@@ -214,7 +216,7 @@ interface TrashEntry {
 
 ## 路径与安全边界
 
-- 插件唯一可写目录为 `<DSH_HOME>/archive-manager/`；`sessions/` 下的原始日志只通过目录 `rename` 移入回收站，不直接删除。
+- 插件自身唯一可写目录为 `<DSH_HOME>/archive-manager/`；`sessions/` 下的原始日志只通过目录 `rename` 移入回收站，不直接删除（永久删除通过宿主 `workspaceRegistry.deleteSession` 清理剩余历史与子会话/旁支日志）。
 - `sessionId` 白名单：`^[A-Za-z0-9_-]{1,128}$`。`assertSessionId` 用于请求入参，`isSafeSessionId` 用于过滤外部文件中的 ID。
 - `isInside(parent, child)` 使用 `path.resolve` 后比较并补路径分隔符，避免 `C:\a\b2` 被误判为位于 `C:\a\b` 内。
 - `realish` 对存在的路径取 `realpath`；不存在时逐级向上找到最近的已存在祖先，取其 `realpath` 再拼回剩余路径段，保证 Windows 8.3 短路径（如 `RUNNER~1`）与 junction 下同一棵树路径形态一致。
@@ -227,7 +229,9 @@ interface TrashEntry {
 - 与归档集合相关的写入：
   - `restore`、`trash/restore`、`orphans/remove` 在动手前检查 `workspaceRegistry` 是否具备 `archiveSession` / `unarchiveSession`；缺失时返回 500 `no-registry`。
   - 软删（`trash`、`trash/all`）不写入 `workspaceRegistry`，registry 缺席时也可工作。
-- 降级路径下无活动探针时，软删记录警告后继续（已知限制，不静默忽略）。
+  - 永久删除/清空优先调用 `workspaceRegistry.deleteSession`（特性探测）；旧宿主没有该方法或返回 unknown 时回退到 `unarchiveSession` + entity `detachSession`。registry 缺席时仍可删除回收站负载，`recordCleanup.error` 回报 `no-registry`。
+  - `trash/purge`、`trash/empty` 通过 `makeLiveProbe`（宿主 `sessions` 服务；存在带 `parentSession` 的活体会话时读取 `sessionPersistence` header 补全祖先链）检查 root 与子孙是否仍被加载；命中时返回 409 `session-live`，不删除日志且保留回收站条目。软删（`trash`、`trash/all`）不做 live 拒绝，仍只做活动检查。
+- 降级路径下无活动探针时，软删记录警告后继续（已知限制，不静默忽略）；无 live 探针或探针抛错时同样记录警告并继续。
 
 ## 前端结构（`client.js`）
 
@@ -247,6 +251,7 @@ interface TrashEntry {
   - 归档页打开期间订阅宿主 workspaces 快照，侧栏归档/取消归档即时刷新；另有 5 秒兜底轮询与 window `focus`/`visibilitychange` 补刷；确认面板打开、写操作在途或页面隐藏时暂停。
   - 统计失败不阻塞页面，顶部显示「统计不可用」；单条操作失败在确认条内联显示原因。
   - 所有成功操作以 toast 显示结果并刷新列表；破坏性操作不采用乐观更新。
+  - 宿主会话列表同步：解析客户端 `sessions` 服务（`refresh` / `handleSessionRemoved`，特性探测且吞掉异常）；面板挂载、单条移入回收站、批量移入与清理孤儿记录成功后刷新一次；永久删除/清空按 `removedSessionIds` 逐个 `handleSessionRemoved` 再刷新一次（在途旧响应会应用 remove mutation）；回收站还原后顺序刷新两次以覆盖在途旧基线并补回还原后的会话。
 - 导出：`apply`、`inject`；`__pure`（纯函数与 `createDetailController`、`detailSoftError`、`archiveCountLabel`、`filterTrashEntries`、`trashCountLabel`、`orphanScopeText`、`trashRestoreArchiveError`、`trashRestoreSuccessText` 等）；`__internals`（`ConfirmStrip`、`ArchiveManagerPage`）。后两者供测试使用，宿主只读取 `apply` 与 `inject`。
 
 ## 缓存与性能约束
@@ -257,13 +262,15 @@ interface TrashEntry {
 
 ## 已知边界
 
-- 恢复、回收站还原、清理孤儿记录依赖宿主 `workspaceRegistry`；纯 headless 环境缺少该服务时只能得到 500 `no-registry`。
+- 恢复、回收站还原、清理孤儿记录依赖宿主 `workspaceRegistry`；纯 headless 环境缺少该服务时返回 500 `no-registry`，永久删除仍可删除负载并回报 `no-registry`。旧宿主没有 `deleteSession` 时永久删除回退到 `unarchiveSession` + `detachSession`。
 - `detail` 走前缀读取时 `eventCount` 是下界，必须结合 `eventCountExact: false` 展示为「事件 ≥N 条」。
 - 标题只从 projcache 读取，缺失时以 `sessionId` 占位并标记 `hasTitle: false`；首条用户消息只在 `detail` 中按需解析。
 - `createdAt` 缺少 projcache 字段时取文件 `birthtimeMs`；文件系统不记录创建时间时为空。
 - 活体检查依赖宿主的 events 能力与 `workspace/session-activity` provider；探针不可用时软删记录警告后继续。
+- 永久删除/清空回收站的内存 live 检查依赖宿主 `sessions` 服务（带 `parentSession` 的活体会话还需要 `sessionPersistence` 可读）；服务缺失或读取失败时降级为未发现活体会话并继续。
+- 宿主 `deleteSession` 会连带删除仍存在的子会话/旁支日志，并把它们的 ID 一并放进 `removedSessionIds`；若宿主在中途拒绝，部分子会话日志可能已被删除，回执与文案会如实提示。
 - 未归档会话（仅 API 可达）被软删后，其工作区槽位保留到宿主重启后由宿主过滤。
 - 清理孤儿记录遇到负载仍在回收站中的条目会跳过，需先还原或永久删除。
 - 列表默认最多返回 200 条，接口 `limit` 上限 500；批量移入与清理孤儿记录的目标集合由服务端全量重算。
-- 不管理附件；永久删除只释放回收站条目内的会话日志目录，不删除 projcache 或附件。
+- 不管理附件与 `session_projcache` 标题缓存；永久删除会通过宿主 `deleteSession` 清理仍存在的子会话/旁支日志，再释放回收站条目内的会话日志目录。
 - 回收站不会自动过期。
