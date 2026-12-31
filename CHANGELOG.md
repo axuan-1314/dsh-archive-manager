@@ -2,6 +2,16 @@
 
 本文件记录面向用户的版本变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.3.9] - 2027-01-01
+
+### 修复
+- 还原路径归一化在 Windows 8.3 短路径（例如 CI runner 的 `RUNNER~1` 临时目录）与目录 junction 下误判为越界：`realish` 改为对最近的已存在祖先取 `realpath` 再拼回剩余段，保证同一棵树下的路径形态一致。
+- `assertInsideTrash` 额外校验回收站根目录位于插件根目录内，拒绝回收站目录被替换成指向外部的 junction/符号链接。
+- 补充回收站内不存在子路径的归一化回归测试，以及 8.3 短路径下的 `assertInsideTrash` / `restoreFromTrash` 回归覆盖。
+
+### 升级提示
+- 需要 DeepSeek Harness `>=0.3.0-0 <0.5.0-0`；升级后无需执行额外操作。
+
 ## [0.3.8] - 2027-01-01
 
 ### 新增

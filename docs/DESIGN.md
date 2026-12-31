@@ -217,8 +217,8 @@ interface TrashEntry {
 - 插件唯一可写目录为 `<DSH_HOME>/archive-manager/`；`sessions/` 下的原始日志只通过目录 `rename` 移入回收站，不直接删除。
 - `sessionId` 白名单：`^[A-Za-z0-9_-]{1,128}$`。`assertSessionId` 用于请求入参，`isSafeSessionId` 用于过滤外部文件中的 ID。
 - `isInside(parent, child)` 使用 `path.resolve` 后比较并补路径分隔符，避免 `C:\a\b2` 被误判为位于 `C:\a\b` 内。
-- `realish` 对存在的路径取 `realpath`，不存在时回落到 `resolve` 后的路径，用于统一比较。
-- `assertInsideTrash(home, candidate)` 是永久删除的最后一道检查：目标 `realpath` 后必须位于回收站根目录内，且不能等于回收站根目录本身。
+- `realish` 对存在的路径取 `realpath`；不存在时逐级向上找到最近的已存在祖先，取其 `realpath` 再拼回剩余路径段，保证 Windows 8.3 短路径（如 `RUNNER~1`）与 junction 下同一棵树路径形态一致。
+- `assertInsideTrash(home, candidate)` 是永久删除的最后一道检查：先校验回收站根目录 `realpath` 后位于插件根目录内（拒绝被替换成指向外部的链接），再校验目标 `realpath` 后位于回收站根目录内，且不能等于回收站根目录本身。
 - 永久删除、清空、还原、还原目标检查、回收站同名检查均以 `assertInsideTrash` 或 `sessionId` 白名单为前提。
 - `restoreFromTrash` 还原目标：`meta.relPath` 不得为绝对路径、按 `realish(sessionsRoot)` 解析后必须位于 sessions 真实根内且不能等于根自身；同时逐级检查父目录祖先经 `realish` 后仍在根内，拒绝根内 junction/symlink 穿透；`meta.sessionId` 若为字符串必须通过 `isSafeSessionId`，否则按 `trash-corrupt` 拒绝。
 - `readTrashDetail`（`detail { trashedId }`）只读回收站条目内 `session/session.v4.jsonl.zstd`，经 `assertInsideTrash` 与 `realpath` 后再次校验仍在回收站真实根内。
