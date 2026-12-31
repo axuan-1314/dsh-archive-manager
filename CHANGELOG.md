@@ -2,12 +2,23 @@
 
 本文件记录面向用户的版本变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.3.10] - 2027-01-01
+
+### 变更
+- 发布流程统一为与 `dsh-tray-bridge` 一致的规范：`docs/RELEASING.md` 明确版本准备、插件索引更新、校验、标签与发布包、推送与 GitHub Release 步骤。
+- 仓库自检脚本调整为 `scripts/check.mjs`（`npm run check`），同时检查仓库内 JS/MJS 语法与 JSON 文件；`npm test` 先执行自检再运行测试。
+- 测试文件统一使用 `.test.mjs` 后缀；发布元数据检查扩展为校验 README、README.en 的版本号与安装包文件名、CHANGELOG 当前版本条目与发布流程文档。
+- 兼容声明 `engines.dsh` 统一为 `>=0.3.0-0 <0.4.0 || >=0.4.0-0 <0.5.0-0`。
+- 插件索引条目（`dsh-tray-bridge` 仓库 `index.json`）更新至 v0.3.10，插件简介与 `package.json` 描述保持一致。
+
+### 升级提示
+- 需要 DeepSeek Harness `>=0.3.0-0 <0.4.0 || >=0.4.0-0 <0.5.0-0`；升级后无需执行额外操作。
+
 ## [0.3.9] - 2027-01-01
 
 ### 修复
 - 还原路径归一化在 Windows 8.3 短路径（例如 CI runner 的 `RUNNER~1` 临时目录）与目录 junction 下误判为越界：`realish` 改为对最近的已存在祖先取 `realpath` 再拼回剩余段，保证同一棵树下的路径形态一致。
 - `assertInsideTrash` 额外校验回收站根目录位于插件根目录内，拒绝回收站目录被替换成指向外部的 junction/符号链接。
-- 补充回收站内不存在子路径的归一化回归测试，以及 8.3 短路径下的 `assertInsideTrash` / `restoreFromTrash` 回归覆盖。
 
 ### 升级提示
 - 需要 DeepSeek Harness `>=0.3.0-0 <0.5.0-0`；升级后无需执行额外操作。

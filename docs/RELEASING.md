@@ -1,63 +1,64 @@
 # 发布流程
 
-面向维护者的发布检查单。版本号遵循语义化版本：破坏性变更升 major，新功能升 minor，修复、文档与内部整理升 patch。
+本文档描述维护者发布新版本时的标准步骤。
 
-## 1. 发布前
+## 1. 准备版本
 
-- [ ] `gh auth status` 已登录且有仓库写权限。
-- [ ] 当前位于默认分支（`master`），工作区干净。
-- [ ] 核对 README、README.en、docs 与仓库 About 的声明与实现一致。
-- [ ] `npm test` 与 `npm run check` 通过，且 GitHub Actions CI（`windows-latest`，Node 22/24）通过。
-- [ ] `npm pack --dry-run` 清单正常：包含 `lib/`、`client.js`、`cordis.patch.yml`、`docs/DESIGN.md`、`docs/RELEASING.md`、`CHANGELOG.md`、`README.md`、`README.en.md`、`SECURITY.md`、`LICENSE`，不含测试、脚本与临时文件。
+1. 更新 `package.json` 的 `version`。
+2. 更新 `README.md` 与 `README.en.md` 中的当前版本号及安装包文件名。
+3. 在 `CHANGELOG.md` 顶部新增当前版本条目，按「新增 / 变更 / 修复 / 升级提示」记录面向用户的变更与升级步骤。
+4. 更新 `docs/DESIGN.md` 中涉及版本行为的说明（如有变化）。
 
-## 2. 版本提交
+## 2. 更新插件索引
 
-1. 功能与修复提交使用 Conventional Commits：`feat(scope): ...`、`fix(scope): ...`、`docs: ...` 等。
-2. 提交 `chore(release): prepare vX.Y.Z`，包含：
-   - `package.json` 的 `version`；
-   - `README.md` 的「当前版本」与发布包链接；
-   - `CHANGELOG.md` 新增 `## [X.Y.Z] - YYYY-MM-DD` 段落；
-   - 必要的文档与测试更新。
-3. 在发布提交上创建注解 tag：
+本仓库的插件索引条目维护在 `dsh-tray-bridge` 仓库根目录的 `index.json`。
+
+1. 先提交版本、变更日志与文档改动，提交信息使用 `chore(release): prepare vX.Y.Z`。
+2. 在 `dsh-tray-bridge` 仓库更新 `index.json` 中 `dsh-archive-manager` 的最新版本记录：
+   - `version` 与 `package.json` 一致；
+   - `engines.dsh` 与 `package.json` 一致；
+   - `source.commit` 指向前一步生成的发布提交（40 位提交 SHA）；
+   - `publishTimestamp` 为当前 Unix 时间戳；
+   - 插件标题与简介使用正式、简洁的描述。
+3. 在 `dsh-tray-bridge` 仓库单独提交 `index.json`，提交信息使用 `chore(index): publish dsh-archive-manager vX.Y.Z`。
+
+## 3. 校验
+
+```bash
+npm test
+node scripts/check.mjs
+npm pack --dry-run
+```
+
+确认测试与自检均无失败，打包清单仅包含发布所需文件且不含测试与内部文档。
+
+## 4. 标签与发布包
+
+1. 在发布提交上打注解标签：
 
    ```bash
    git tag -a vX.Y.Z -m "dsh-archive-manager vX.Y.Z"
    ```
 
-   本仓库没有 `index.json`，tag 直接打在 `prepare` 提交上。
+2. 生成发布产物：
 
-## 3. 构建产物
+   ```bash
+   npm pack --pack-destination <输出目录>
+   git archive --format=zip --prefix=dsh-archive-manager-X.Y.Z/ -o <输出目录>/dsh-archive-manager-X.Y.Z.zip vX.Y.Z
+   ```
 
-```powershell
-$Out = "<工作区>/release-vX.Y.Z"
-New-Item -ItemType Directory -Force -Path $Out | Out-Null
-npm pack --pack-destination $Out "<本仓库路径>"
-git -C "<本仓库路径>" archive --format=zip --prefix="dsh-archive-manager-X.Y.Z/" -o (Join-Path $Out "dsh-archive-manager-X.Y.Z.zip") vX.Y.Z
-Get-FileHash (Join-Path $Out "dsh-archive-manager-X.Y.Z.tgz") -Algorithm SHA256
-Get-FileHash (Join-Path $Out "dsh-archive-manager-X.Y.Z.zip") -Algorithm SHA256
-```
+## 5. 推送与 GitHub Release
 
-## 4. 推送与 Release
-
-1. 推送默认分支与 tag：
+1. 推送主分支与标签：
 
    ```bash
    git push origin master
-   git push origin refs/tags/vX.Y.Z
+   git push origin vX.Y.Z
    ```
 
-2. Release 说明直接复用 `CHANGELOG.md` 对应版本段落，保持同一文本。
-3. 创建 Release 并上传附件：
-
-   ```powershell
-   gh release create vX.Y.Z <tgz> <zip> --title vX.Y.Z --notes-file <notes.md> --verify-tag
-   ```
-
-4. 更新仓库 About 描述，与 README 定位一致。
-
-## 5. 发布后核验
-
-- [ ] 远端默认分支与 tag 指向预期提交。
-- [ ] Release 附件名称与大小正确。
-- [ ] 远端 README、CHANGELOG 内容与本地一致。
-- [ ] 本地 `origin/<默认分支>` 引用与远端一致。
+2. 创建 GitHub Release，标题使用 `vX.Y.Z`，说明包含：
+   - 版本概览
+   - 新增、变更、修复
+   - 升级提示
+   - 下载附件说明
+3. 上传 `dsh-archive-manager-X.Y.Z.tgz` 与 `dsh-archive-manager-X.Y.Z.zip`。

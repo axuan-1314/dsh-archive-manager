@@ -11,8 +11,8 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 > [!NOTE]
 > 非 DeepSeek 官方插件，与 DeepSeek 官方无关。
 
-- 当前版本：0.3.9
-- 适配环境：DeepSeek Harness `>=0.3.0-0 <0.5.0-0`；Node.js `^22.19.0` 或 `>=24.0.0`
+- 当前版本：0.3.10（变更记录见 [CHANGELOG.md](CHANGELOG.md)）
+- 适配环境：DeepSeek Harness `>=0.3.0-0 <0.4.0 || >=0.4.0-0 <0.5.0-0`；Node.js `^22.19.0` 或 `>=24.0.0`
 - 发布包：[GitHub Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest)
 - 许可证：MIT
 
@@ -42,9 +42,9 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 ### 方式二：发布包安装
 
 1. 从 [Releases](https://github.com/axuan-1314/dsh-archive-manager/releases/latest) 下载：
-   - `dsh-archive-manager-0.3.9.tgz`：安装包，包含运行所需文件；
-   - `dsh-archive-manager-0.3.9.zip`：完整源码包，包含测试与文档。
-2. 在 DSH **插件 → 添加插件** 中选择安装包 `dsh-archive-manager-0.3.9.tgz`，或填写该文件的绝对路径。
+   - `dsh-archive-manager-0.3.10.tgz`：安装包，包含运行所需文件；
+   - `dsh-archive-manager-0.3.10.zip`：完整源码包，包含测试与文档。
+2. 在 DSH **插件 → 添加插件** 中选择安装包 `dsh-archive-manager-0.3.10.tgz`，或填写该文件的绝对路径。
 
 安装后左侧栏出现「归档」入口，主面板包含「归档」与「回收站」两个页签。
 
@@ -116,8 +116,8 @@ DeepSeek Harness 归档管理插件：查看和搜索归档会话、恢复归档
 确认 `dsh.profile.bundles` 包含 `dsh-archive-manager` 后，在该 profile 目录执行 `pnpm install`。
 
 ```bash
-node --test                          # 单元测试
-npm run check                        # 语法检查（lib / client.js / scripts / test）
+npm test                             # 自检 + 单元测试
+npm run check                        # 语法与 JSON 自检（node scripts/check.mjs）
 npm pack --dry-run                   # 检查发布包文件清单
 node scripts/smoke-readonly.mjs      # 对 DSH_HOME（默认 ~/.dsh）执行只读冒烟
 node scripts/diagnose-readonly.mjs   # 对比只读调用前后的文件变化
