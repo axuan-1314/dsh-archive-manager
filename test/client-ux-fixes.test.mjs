@@ -1169,7 +1169,7 @@ test("trash/restore 成功且 wasArchived=false：toast 说「已回到原位置
   assert.ok(page.requestsOf("list").length > listBefore);
 });
 
-// ================= 审查追加：确认条/在途时锁搜索框与清空按钮 =================
+// ================= 补充覆盖：确认条/在途时锁搜索框与清空按钮 =================
 
 test("确认条打开时锁定搜索框与清空按钮，取消后恢复并可清空搜索", async (t) => {
   const page = mountPage({

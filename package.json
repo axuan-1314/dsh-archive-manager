@@ -2,7 +2,7 @@
   "name": "dsh-archive-manager",
   "version": "0.3.9",
   "private": true,
-  "description": "DeepSeek Harness 归档管理插件：归档列表、搜索、恢复、回收站（软删/还原/永久删除/清空/批量移入/搜索与详情预览）与孤儿记录清理。",
+  "description": "DeepSeek Harness 归档管理插件：归档会话列表、搜索、恢复、回收站（含搜索与详情预览）与日志缺失记录清理。",
   "author": "axuan-1314",
   "license": "MIT",
   "homepage": "https://github.com/axuan-1314/dsh-archive-manager#readme",
@@ -33,8 +33,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test",
-    "check": "node scripts/check-syntax.mjs"
+    "test": "node scripts/check.mjs && node --test \"test/*.test.mjs\"",
+    "check": "node scripts/check.mjs"
   },
   "keywords": [
     "deepseek-harness",
@@ -45,7 +45,7 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.3.0-0 <0.5.0-0"
+    "dsh": ">=0.3.0-0 <0.4.0 || >=0.4.0-0 <0.5.0-0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-client-ui-slots": "*"

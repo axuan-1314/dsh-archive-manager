@@ -1,8 +1,8 @@
 // 列表数据源测试：cwd 与 createdAt 的取值链、按目录搜索、统计与列表同源。
 //
-// 为什么单开一个文件而不是塞进 api.test.js：这里测的是 scan/store 这一层
+// 为什么单开一个文件而不是塞进 api.test.mjs：这里测的是 scan/store 这一层
 // 的取值链本身（哪一级赢了、输了会掉到哪一级），走 HTTP 会让断言绕远路；
-// api.test.js 那层继续只管「路由通不通、字段有没有漏」。
+// api.test.mjs 那层继续只管「路由通不通、字段有没有漏」。
 //
 // 关于 createdAt：真实数据里 projcache 的 identity 段只有 formatVersion，
 // 没有 createdAt（实测 340/340），所以线上主要走文件 birthtimeMs。夹具是唯一

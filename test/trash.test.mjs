@@ -954,7 +954,7 @@ test("完整往返：移入 → 还原 → 再移入 → 永久删除", async ()
     await moveToTrash(home, sessionId, { wasArchived: true });
     await restoreFromTrash(home, sessionId);
     assert.equal((await stat(join(dir, "session.v4.jsonl.zstd"))).size, bytes);
-    // 第二轮：软删 + 永久删
+    // 随后：软删 + 永久删
     await moveToTrash(home, sessionId, { wasArchived: true });
     const purged = await purgeTrashed(home, sessionId);
     assert.equal(purged.deleted, true);

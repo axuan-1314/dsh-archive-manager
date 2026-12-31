@@ -400,7 +400,7 @@ if (withLog.length > 0) {
       truth === null ? "全量也没有首条消息" : `全量 ${truth.length} 字`);
   }
 } else {
-  check("有可解压的日志", true, "SKIP — 无 hasLog 条目，detail 全量解压路径本机无从验证");
+  check("有可解压的日志", true, "SKIP — 无 hasLog 条目，detail 全量解压路径无法在当前环境验证");
 }
 
 // ---- 5. 回收站只读 ----
